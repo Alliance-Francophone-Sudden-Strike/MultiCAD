@@ -206,59 +206,13 @@ int SetUiScaleExport(float /*scale*/, int logicalWidth, int logicalHeight)
     return UIScale::Active();
 }
 
-// HS2Engine's zoom out: nonzero when the game draws a view larger than the screen; then
-// `width` x `height` is the screen the player sees, which the engine lays the UI out on.
-int GetPresentedSizeExport(int* width, int* height)
-{
-#pragma comment(linker, "/EXPORT:" "GetPresentedSize=" __FUNCDNAME__)
-
-    if (!Screen::ViewMode())
-        return 0;
-    if (width)
-        *width = Screen::presentWidth_;
-    if (height)
-        *height = Screen::presentHeight_;
-    return 1;
-}
-
-// HS2Engine's zoom out: the view the game must draw now (it follows the zoom), at the
-// origin of the frame. Zero when the game draws its stock view.
-int GetViewSizeExport(int* width, int* height)
-{
-#pragma comment(linker, "/EXPORT:" "GetViewSize=" __FUNCDNAME__)
-
-    int w = 0, h = 0;
-    if (!Zoom::GetState().requestedView(w, h))
-        return 0;
-    if (width)
-        *width = w;
-    if (height)
-        *height = h;
-    return Zoom::GetState().native() ? 2 : 1;  // 2: native, the game draws its UI at the screen's size
-}
-
-// With GetViewSize: where that view goes, from the origin of the game's view now (world pixels).
-int GetViewOriginExport(int* x, int* y)
-{
-#pragma comment(linker, "/EXPORT:" "GetViewOrigin=" __FUNCDNAME__)
-
-    int ox = 0, oy = 0;
-    if (!Zoom::GetState().requestedOrigin(ox, oy))
-        return 0;
-    if (x)
-        *x = ox;
-    if (y)
-        *y = oy;
-    return 1;
-}
-
 // HS2Engine draws the zoom indicator as a UI element. The first call stops MultiCAD's own
 // indicator. `size` is the caller's sizeof(ZoomIndicatorInfo); fields may only be added.
 // Zero for any other game dll (no HS2Engine zoom): MultiCAD keeps its indicator.
 struct ZoomIndicatorInfo
 {
     int size;
-    int count;     // the levels (notches), 0.7x .. 3x at 1080p
+    int count;     // the levels (notches), 1x .. 2x
     int home;      // the 1x level's index
     int position;  // the shown scale on the levels, 256 for each level, 0 = the lowest
     int visible;   // [Game] ZoomIndicator / PersistentZoomIndicator, 1.5 s after a zoom change

@@ -672,14 +672,14 @@ int main()
     anchored.setZoomOnCursor(true);
     anchored.setBattlefield({ 0, 0, 1600, 800 });
     anchored.setPointer(1200, 600);
-    assert(anchored.addWheelDelta(960) && anchored.scale() == kLimitScale);
+    assert(anchored.addWheelDelta(480) && anchored.scale() == kMaxScale);
     for (uint32_t t = 0; t <= kSmoothZoomMs; t += 10)
     {
         anchored.updatePan(0, 0, 5000 + t);
         anchored.markPresented();
         assert(std::abs(anchored.mapX(1200) - 1200) <= 2 && std::abs(anchored.mapY(600) - 600) <= 2);
     }
-    assert(anchored.fineScale() == kLimitScale * kFineSteps);
+    assert(anchored.fineScale() == kMaxScale * kFineSteps);
 
     // The camera speed follows the scale on screen: at 2x, half.
     State speed;
@@ -694,18 +694,18 @@ int main()
     speed.scaleCameraMovement(dx, dy);
     assert(dx == 4 && dy == -4);
 
-    // HS2Engine's range: 1x to 3x in steps of 0.25x.
+    // HS2Engine's range: 1x to 2x in steps of 0.25x, as upstream.
     State far;
     far.setMode(Mode::On);
     far.setSmooth(true);
-    assert(far.maxScale() == kLimitScale && far.stepScale() == 1);
+    assert(far.maxScale() == kMaxScale && far.stepScale() == 1);
     far.setBattlefield({ 0, 0, 1920, 1080 });
     assert(far.addWheelDelta(120) && far.scale() == 5);
-    assert(far.addWheelDelta(120 * 10) && far.scale() == kLimitScale);
+    assert(far.addWheelDelta(120 * 10) && far.scale() == kMaxScale);
     far.updatePan(0, 0, 0);
     far.updatePan(0, 0, kSmoothZoomMs);
-    assert(far.transform().source.width == 640 && far.transform().source.height == 360);
-    assert(far.addWheelDelta(-120) && far.scale() == 11);
+    assert(far.transform().source.width == 960 && far.transform().source.height == 540);
+    assert(far.addWheelDelta(-120) && far.scale() == 7);
     far.setSmooth(false);
     assert(far.maxScale() == kMaxScale && far.stepScale() == 1 && far.scale() == kMinScale);
 
@@ -717,13 +717,13 @@ int main()
     retrace.setZoomOnCursor(true);
     retrace.setBattlefield({ 0, 0, 1600, 800 });
     retrace.setPointer(1200, 600);
-    assert(retrace.addWheelDelta(120 * 8) && retrace.scale() == kLimitScale);
+    assert(retrace.addWheelDelta(120 * 8) && retrace.scale() == kMaxScale);
     retrace.updatePan(0, 0, 6000);
     retrace.updatePan(0, 0, 6000 + kSmoothZoomMs);
-    assert(retrace.fineScale() == kLimitScale * kFineSteps);
+    assert(retrace.fineScale() == kMaxScale * kFineSteps);
     retrace.setZoomOnCursor(false);
     retrace.setPointer(100, 100); // the opposite corner
-    for (int step = 0; step < kLimitScale - kMinScale; ++step)
+    for (int step = 0; step < kMaxScale - kMinScale; ++step)
     {
         assert(retrace.addWheelDelta(-120));
         const uint32_t start = 7000 + step * 1000;
@@ -745,14 +745,14 @@ int main()
     centred.setZoomOnCursor(true);
     centred.setBattlefield({ 0, 0, 1600, 800 });
     centred.setPointer(1200, 600);
-    assert(centred.addWheelDelta(120 * 8) && centred.scale() == kLimitScale);
+    assert(centred.addWheelDelta(120 * 8) && centred.scale() == kMaxScale);
     centred.updatePan(0, 0, 8000);
     centred.updatePan(0, 0, 8000 + kSmoothZoomMs);
     centred.markPresented();
     const int centreX = centred.mapX(800), centreY = centred.mapY(400);
-    assert(centreX > 1000 && centreY > 450); // the crop is off-centre, towards the cursor
+    assert(centreX > 900 && centreY > 450); // the crop is off-centre, towards the cursor
     centred.setPointer(100, 100);
-    for (int step = 0; step < kLimitScale - kMinScale; ++step)
+    for (int step = 0; step < kMaxScale - kMinScale; ++step)
     {
         assert(centred.addWheelDelta(-120));
         const uint32_t start = 9000 + step * 1000;
@@ -773,10 +773,10 @@ int main()
     instant.setSmooth(true, false);
     instant.setBattlefield({ 0, 0, 1600, 800 });
     assert(instant.hs2Zoom() && !instant.smooth());
-    assert(instant.maxScale() == kLimitScale && instant.stepScale() == 1);
+    assert(instant.maxScale() == kMaxScale && instant.stepScale() == 1);
     assert(instant.addWheelDelta(120) && instant.scale() == 5);
     assert(instant.fineScale() == 5 * kFineSteps && !instant.animating());
-    assert(instant.addWheelDelta(120 * 10) && instant.fineScale() == kLimitScale * kFineSteps);
+    assert(instant.addWheelDelta(120 * 10) && instant.fineScale() == kMaxScale * kFineSteps);
     instant.zoomOutFully();
     assert(instant.fineScale() == kMinFineScale && !instant.zoomed() && !instant.animating());
 
@@ -791,71 +791,14 @@ int main()
     assert(steppedOut.addWheelDelta(-120) && steppedOut.scale() == 7);
     assert(steppedOut.transform().source.x == 43); // the cursor anchor clamps: a slide
 
-    // The indicator shows one level for each wheel step: five for 1x to 3x by 0.5x.
+    // The indicator shows one level for each wheel step: five for 1x to 2x by 0.25x.
     std::vector<uint16_t> tall(64 * 400, 0);
-    DrawIndicatorSquares16(tall.data(), 64, 64, 400, static_cast<float>(kLimitScale), false, 16,
-        PanelScale::kMinQuarters, kLimitScale, 2);
+    DrawIndicatorSquares16(tall.data(), 64, 64, 400, static_cast<float>(kMaxScale), false);
     int lit = 0;
     for (int y = 0; y < 400; ++y)
         lit += tall[y * 64 + 18] != 0;
     assert(lit == 5 * 12);
-    assert(IndicatorLevelFraction(10.f, 1, kLimitScale, 2) == 1.f);  // 2.5x lights its dot
-    assert(IndicatorLevelFraction(10.f, 0, kLimitScale, 2) == 0.f);  // not the 3x one
-    assert(IndicatorLevelFraction(11.f, 0, kLimitScale, 2) == 0.5f); // halfway to 3x
-
-    // HS2Engine view mode: a 2736 px view (1920 / 0.7) on a 1920 px screen zooms out to 0.7x.
-    {
-        State view;
-        view.setMode(Mode::On);
-        view.setSmooth(true, false);
-        view.setViewRatio(1920, 1080, 2736, 1536);
-        int vw = 0, vh = 0;
-        assert(view.requestedView(vw, vh) && vw == 1920 && vh == 1080);  // the game draws 1x
-        assert(view.fullFineScale() == 45);
-        view.setBattlefield({ 0, 0, 2736, 1536 });
-        assert(view.fineScale() == kMinFineScale && view.zoomed()); // a mission starts at 1x
-        assert(!view.native());                                       // the game's view is not the screen yet
-        view.setBattlefield({ 0, 0, 1920, 1080 });                    // the game resized it
-        assert(view.native() && !view.zoomed());                      // native 1x: the stock frame
-        assert(view.transform().destination.width == 1920);
-        view.setBattlefield({ 0, 0, 2736, 1536 });                    // 45 = 64 * 1920 / 2736 rounded:
-        assert(std::abs(view.transform().source.width - 1920) <= 4);  // a few pixels off, until the
-        assert(std::abs(view.transform().source.height - 1080) <= 4); // game resizes its view
-        assert(view.addWheelDelta(-120) && view.fineScale() == 58);  // 0.9x
-        assert(view.requestedView(vw, vh) && vw == 2112 && vh == 1184);
-        assert(view.addWheelDelta(-120) && view.fineScale() == 51);  // 0.8x
-        assert(view.requestedView(vw, vh) && vw == 2400 && vh == 1352);
-        assert(view.addWheelDelta(-120) && view.fineScale() == 45);  // 0.7x: the whole view
-        assert(!view.zoomed() && view.transform().source.width == 2736);
-        assert(!view.addWheelDelta(-120));                            // the limit
-        assert(view.levelCount() == 12 && view.homeLevel() == 3);      // 0.7 0.8 0.9 1 1.25 .. 3
-        assert(view.levelPosition256() == 0);
-        view.noteZoomInput(1000);
-        view.setPersistentIndicator(true);
-        assert(view.indicatorVisible(1000 + kIndicatorHoldMs));      // below 1x counts as zoomed
-        view.setPersistentIndicator(false);
-        assert(!view.indicatorVisible(1000 + kIndicatorHoldMs));
-        assert(view.addWheelDelta(120) && view.fineScale() == 51);
-        assert(view.addWheelDelta(120) && view.fineScale() == 58);
-        assert(view.addWheelDelta(120) && view.fineScale() == 64);
-        view.setBattlefield({ 0, 0, 1920, 1080 });                    // the game's view: the screen again
-        assert(view.addWheelDelta(120) && view.fineScale() == 80);   // 1.25x
-        assert(view.levelPosition256() == 4 * 256);
-        assert(view.addWheelDelta(120) && view.fineScale() == 96);   // 1.5x
-        assert(view.transform().source.width == 1280);                // 1920 / 1.5
-        view.zoomOutFully();
-        assert(view.fineScale() == kMinFineScale);                    // the middle button: 1x
-        assert(view.viewportExtent(1920) == 1920);
-        view.setViewRatio(2880, 1620, 3840, 2160);                    // capped view: 0.75x, then 0.8x
-        assert(view.fullFineScale() == 48);
-        view.setBattlefield({ 0, 0, 3840, 2160 });
-        assert(view.addWheelDelta(-120) && view.fineScale() == 58);
-        assert(view.addWheelDelta(-120) && view.fineScale() == 51);
-        assert(view.addWheelDelta(-120) && view.fineScale() == 48);
-        assert(view.levelCount() == 12 && view.homeLevel() == 3);
-        view.setViewRatio(1920, 1080, 1920, 1080);                    // no view mode ([Game] ZoomOut=off)
-        assert(view.fullFineScale() == kMinFineScale);
-        assert(!view.addWheelDelta(-120));
-        assert(view.levelCount() == 9 && view.homeLevel() == 0);       // 1 1.25 .. 3
-    }
+    assert(IndicatorLevelFraction(7.f, 1) == 1.f);   // 1.75x lights its dot
+    assert(IndicatorLevelFraction(7.f, 0) == 0.f);   // not the 2x one
+    assert(IndicatorLevelFraction(7.5f, 0) == 0.5f); // halfway to 2x
 }

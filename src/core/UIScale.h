@@ -19,10 +19,8 @@ namespace UIScale
     struct State
     {
         bool allowed = false;
-        int logicalWidth = 0;   // as the engine asked (SetUiScale)
+        int logicalWidth = 0;
         int logicalHeight = 0;
-        int width = 0;          // the real size the logical screen maps to: the surface, or in
-        int height = 0;         // HS2Engine's native zoom (1x and above) the presented screen
     };
 
     inline State& GetState()
@@ -31,37 +29,20 @@ namespace UIScale
         return state;
     }
 
-    // A logical size that is not smaller than the target (scale 1) leaves the map off.
-    inline bool Active()
-    {
-        const State& s = GetState();
-        return s.allowed && s.logicalWidth > 0 && s.logicalHeight > 0 &&
-            s.logicalWidth <= s.width && s.logicalHeight <= s.height &&
-            (s.logicalWidth < s.width || s.logicalHeight < s.height);
-    }
-    inline int Width() { return GetState().width; }
-    inline int Height() { return GetState().height; }
+    inline bool Active() { const State& s = GetState(); return s.allowed && s.logicalWidth > 0 && s.logicalHeight > 0; }
 
-    inline void Allow(bool allowed) { GetState() = State{ allowed }; }
+    inline void Allow(bool allowed) { GetState() = State{ allowed, 0, 0 }; }
 
-    // Ignored unless allowed.
+    // Ignored unless allowed. A logical size that is not smaller than the real
+    // screen (scale 1) turns the map off.
     inline void Set(int logicalWidth, int logicalHeight, int width, int height)
     {
         State& s = GetState();
-        if (!s.allowed)
-            return;
-        s.logicalWidth = logicalWidth;
-        s.logicalHeight = logicalHeight;
-        s.width = width;
-        s.height = height;
-    }
-
-    // A new real size for the same logical screen (HS2Engine's zoom: the frame below 1x, the
-    // presented screen at 1x and above). At UIScale 1 the presented screen turns the map off.
-    inline void Retarget(int width, int height)
-    {
-        GetState().width = width;
-        GetState().height = height;
+        const bool valid = s.allowed && logicalWidth > 0 && logicalHeight > 0 &&
+            logicalWidth <= width && logicalHeight <= height &&
+            (logicalWidth < width || logicalHeight < height);
+        s.logicalWidth = valid ? logicalWidth : 0;
+        s.logicalHeight = valid ? logicalHeight : 0;
     }
 
     // Screen position of the left (top) edge of logical pixel `p`.

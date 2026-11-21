@@ -43,24 +43,6 @@ int main()
     UIScale::Set(1920, 1080, 1920, 1080);
     CHECK(!UIScale::Active());
 
-    // HS2Engine's zoom out (UIScale 1.3 on 1536x960, frame 2192x1368): below 1x the logical
-    // screen maps to the frame, at 1x and above (native) to the presented screen.
-    UIScale::Set(1168, 736, 2192, 1368);
-    CHECK(UIScale::Active() && UIScale::Width() == 2192);
-    UIScale::Retarget(1536, 960);
-    CHECK(UIScale::Active() && UIScale::Width() == 1536);
-    const UIScale::Rect strip = UIScale::MapRect(0, 735, 1167, 735, UIScale::Width(), UIScale::Height());
-    CHECK(strip.x + strip.width == 1536 && strip.y + strip.height == 960);  // the bottom edge
-    UIScale::Retarget(2192, 1368);
-    CHECK(UIScale::Active());
-    // UIScale 1: the logical screen is the presented one; native turns the map off, the frame on.
-    UIScale::Set(1536, 960, 2192, 1368);
-    CHECK(UIScale::Active());
-    UIScale::Retarget(1536, 960);
-    CHECK(!UIScale::Active());
-    UIScale::Retarget(2192, 1368);
-    CHECK(UIScale::Active());
-
     std::printf(g_failures ? "%d failures\n" : "uiscale ok\n", g_failures);
     return g_failures != 0;
 }
