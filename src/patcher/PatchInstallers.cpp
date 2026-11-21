@@ -152,7 +152,7 @@ bool UninstallGamePatches(TargetState& state)
     // Out of the view mode: the menu draws at the screen's size.
     Screen::SetViewScale(1.0f);
     Zoom::GetState().setViewRatio(0, 0, 0, 0);
-    UIScale::Suspend(false);
+    UIScale::Retarget(Screen::width_, Screen::height_);
     ResetViewWorldFrame();
     ForgetGameMouse();
 

@@ -1650,7 +1650,7 @@ void GameDllHooks::prepareUiElements(UiElementBase* ui)
         // place. The strategic map is not scaled, so it gets them scaled from
         // composeScaledDecor instead: hide the list while it composes.
         void* const decorHead = g_isolationDecorHead ? *g_isolationDecorHead : nullptr;
-        const bool hideDecor = decorHead && UIScale::Active() && isScreenCover(ui, Screen::width_, Screen::height_);
+        const bool hideDecor = decorHead && UIScale::Active() && isScreenCover(ui, UIScale::Width(), UIScale::Height());
         if (hideDecor)
             *g_isolationDecorHead = nullptr;
         ui->vtable->fn_A1000(ui);
@@ -1995,8 +1995,9 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
     if (Zoom::State& zoom = Zoom::GetState(); zoom.viewMode())
     {
         // The game's view follows the zoom: its FILD area is the battlefield, every frame. At
-        // 1x and above the game draws the UI itself (native); the change of UIScale::Active()
-        // makes invalidateOnUiListChange repaint the whole screen.
+        // 1x and above the game draws its view at the screen's size (native) and the UI scale
+        // maps to the presented screen, below 1x to the frame; a change of UIScale::Active()
+        // (UIScale 1: native needs no map) makes invalidateOnUiListChange repaint the whole screen.
         const UiEventArea* field = nullptr;
         for (UiElementBase* ui = data.uiElement; ui && !field; ui = ui->prev)
             if (ui->uiEventArea && ui->uiEventArea->tag == 'FILD')
@@ -2036,12 +2037,12 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
         }
         g_wndMouseSpace = space;
         wasNative = native;
-        UIScale::Suspend(native);
+        UIScale::Retarget(native ? Screen::presentWidth_ : Screen::width_, native ? Screen::presentHeight_ : Screen::height_);
     }
     const uint32_t tick = GetTickCount();
     Zoom::GetState().updatePan(data.cameraX, data.cameraY, tick);
     UiElementBase* const cover = UIScale::Active()
-        ? realScreenCover(data.uiElement, data.surfaceWidth, data.surfaceHeight) : nullptr;
+        ? realScreenCover(data.uiElement, UIScale::Width(), UIScale::Height()) : nullptr;
     const bool uiListChanged = invalidateOnUiListChange(data, cover);
     Zoom::Rect decorGone;
     const LONGLONG decorMark = frameStatsStart();
@@ -4689,14 +4690,14 @@ void GameDllHooks::mapUiPoint(const UiElementBase* self, int& x, int& y)
 {
     if (!uiScaled(self))
         return;
-    x = UIScale::UnmapX(x + self->leftX, Screen::width_) - self->leftX;
-    y = UIScale::UnmapY(y + self->topY, Screen::height_) - self->topY;
+    x = UIScale::UnmapX(x + self->leftX, UIScale::Width()) - self->leftX;
+    y = UIScale::UnmapY(y + self->topY, UIScale::Height()) - self->topY;
 }
 
 UIScale::Rect GameDllHooks::scaledUiRect(const UiElementBase* self)
 {
     if (uiScaled(self))
-        return UIScale::MapRect(self->leftX, self->topY, self->rightX, self->bottomY, Screen::width_, Screen::height_);
+        return UIScale::MapRect(self->leftX, self->topY, self->rightX, self->bottomY, UIScale::Width(), UIScale::Height());
     return { self->leftX, self->topY, self->rightX - self->leftX + 1, self->bottomY - self->topY + 1 };
 }
 
@@ -4707,19 +4708,19 @@ UIScale::Rect GameDllHooks::areaScreenRect(const UiEventArea* area)
         return { area->x, area->y, Screen::width_ - area->x, Screen::height_ - area->y };
     if (UIScale::Active() && isScalableUiTag(area->tag) && area->width > 0 && area->height > 0)
         return UIScale::MapRect(
-            area->x, area->y, area->x + area->width - 1, area->y + area->height - 1, Screen::width_, Screen::height_);
+            area->x, area->y, area->x + area->width - 1, area->y + area->height - 1, UIScale::Width(), UIScale::Height());
     return { area->x, area->y, area->width, area->height };
 }
 
 // The event position inside the area, in the area's own pixels.
 int GameDllHooks::areaLocalX(const UiEventArea* area, int x)
 {
-    return (UIScale::Active() && isScalableUiTag(area->tag) ? UIScale::UnmapX(x, Screen::width_) : x) - area->x;
+    return (UIScale::Active() && isScalableUiTag(area->tag) ? UIScale::UnmapX(x, UIScale::Width()) : x) - area->x;
 }
 
 int GameDllHooks::areaLocalY(const UiEventArea* area, int y)
 {
-    return (UIScale::Active() && isScalableUiTag(area->tag) ? UIScale::UnmapY(y, Screen::height_) : y) - area->y;
+    return (UIScale::Active() && isScalableUiTag(area->tag) ? UIScale::UnmapY(y, UIScale::Height()) : y) - area->y;
 }
 
 // The element's whole buffer on the surface, nearest pixel. Elements are opaque.
@@ -4734,7 +4735,7 @@ bool GameDllHooks::blitScaledUiElement(const UiElementBase* ui, const DrawDecorU
 
     const UIScale::Rect r = scaledUiRect(ui);
     const int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
-    const int x1 = std::min(Screen::width_, r.x + r.width), y1 = std::min(Screen::height_, r.y + r.height);
+    const int x1 = std::min(UIScale::Width(), r.x + r.width), y1 = std::min(UIScale::Height(), r.y + r.height);
     if (x1 <= x0 || y1 <= y0)
         return false;
 
@@ -4750,8 +4751,8 @@ bool GameDllHooks::blitScaledUiElement(const UiElementBase* ui, const DrawDecorU
 
     // Bilinear: the buffers are pixel art, and nearest pixel makes uneven strokes at a fractional scale.
     static std::vector<Tap> columns, rows;
-    buildTaps(columns, x0, x1 - x0, Screen::width_, UIScale::GetState().logicalWidth, ui->leftX, width);
-    buildTaps(rows, y0, y1 - y0, Screen::height_, UIScale::GetState().logicalHeight, ui->topY, height);
+    buildTaps(columns, x0, x1 - x0, UIScale::Width(), UIScale::GetState().logicalWidth, ui->leftX, width);
+    buildTaps(rows, y0, y1 - y0, UIScale::Height(), UIScale::GetState().logicalHeight, ui->topY, height);
 
     Pixel* out = scaled.data();
     for (const Tap& ty : rows)
@@ -4880,7 +4881,8 @@ bool GameDllHooks::composeScaledDecor(const DrawDecorUiElementData& data, UiElem
     gone = {};
     constexpr Pixel kKey = 0xF81F;
     const int lw = UIScale::GetState().logicalWidth, lh = UIScale::GetState().logicalHeight;
-    const int width = Screen::width_, height = Screen::height_;
+    const int width = Screen::width_, height = Screen::height_;  // the buffers (the surface)
+    const int tw = UIScale::Width(), th = UIScale::Height();      // where the logical screen maps
     const size_t screenPixels = static_cast<size_t>(width) * height;
     g_decorBox = {};
     if (cover)
@@ -4943,11 +4945,11 @@ bool GameDllHooks::composeScaledDecor(const DrawDecorUiElementData& data, UiElem
     bool fading = false;
     if (maxX >= 0)
     {
-        const int x0 = std::max(0, UIScale::MapX(minX, width) - 2), x1 = std::min(width, UIScale::MapX(maxX + 1, width) + 2);
-        const int y0 = std::max(0, UIScale::MapY(minY, height) - 2), y1 = std::min(height, UIScale::MapY(maxY + 1, height) + 2);
+        const int x0 = std::max(0, UIScale::MapX(minX, tw) - 2), x1 = std::min(tw, UIScale::MapX(maxX + 1, tw) + 2);
+        const int y0 = std::max(0, UIScale::MapY(minY, th) - 2), y1 = std::min(th, UIScale::MapY(maxY + 1, th) + 2);
         static std::vector<Tap> columns, rows;
-        buildTaps(columns, x0, x1 - x0, width, lw, 0, lw);
-        buildTaps(rows, y0, y1 - y0, height, lh, 0, lh);
+        buildTaps(columns, x0, x1 - x0, tw, lw, 0, lw);
+        buildTaps(rows, y0, y1 - y0, th, lh, 0, lh);
         try
         {
             if (g_decorNow.size() != screenPixels)
@@ -4971,20 +4973,20 @@ bool GameDllHooks::composeScaledDecor(const DrawDecorUiElementData& data, UiElem
             g_decorLastValid = false;
             return false;
         }
-        // View mode: only the first screen pixel of each logical pixel reaches the screen (the
-        // renderer's reduction); the others stay the key, which is never presented.
-        const bool lattice = Screen::ViewMode();
+        // View mode below 1x: only the first screen pixel of each logical pixel reaches the screen
+        // (the renderer's reduction); the others stay the key, which is never presented.
+        const bool lattice = Screen::ViewMode() && !Zoom::GetState().native();
         static std::vector<U8> latticeColumns;
         if (lattice)
         {
             latticeColumns.resize(x1 - x0);
             for (int x = x0; x < x1; ++x)
-                latticeColumns[x - x0] = UIScale::MapX(columns[x - x0].i0, width) == x;
+                latticeColumns[x - x0] = UIScale::MapX(columns[x - x0].i0, tw) == x;
         }
         for (int y = y0; y < y1; ++y)
         {
             const Tap& ty = rows[y - y0];
-            if (lattice && UIScale::MapY(ty.i0, height) != y)
+            if (lattice && UIScale::MapY(ty.i0, th) != y)
                 continue;
             const Pixel* const row0 = scratch.data() + static_cast<size_t>(ty.i0) * lw;
             const Pixel* const row1 = scratch.data() + static_cast<size_t>(ty.i1) * lw;
@@ -5311,7 +5313,7 @@ void GameDllHooks::drawUiElement(UiElementBase* self, const DrawUiElementData& d
     v6.x = tileX;
     v6.y = tileY;
 
-    const bool cover = UIScale::Active() && self->sprites && isScreenCover(self, Screen::width_, Screen::height_);
+    const bool cover = UIScale::Active() && self->sprites && isScreenCover(self, UIScale::Width(), UIScale::Height());
     if (sub_79900(dword_103B708, &v6))
     {
         do
