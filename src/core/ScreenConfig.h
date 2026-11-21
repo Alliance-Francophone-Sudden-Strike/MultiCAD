@@ -264,7 +264,7 @@ public:
         return Zoom::ParseMode(buffer) == Zoom::Mode::On;
     }
 
-    // HS2Engine's zoom out to 0.5x ([Game] ZoomOut, off by default): the view mode.
+    // HS2Engine's zoom out to 0.7x ([Game] ZoomOut, off by default): the view mode.
     static bool GetZoomOut()
     {
         const std::string iniPath = GameIni::Path();

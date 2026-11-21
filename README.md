@@ -66,7 +66,7 @@ _Added by this AF version of the MultiCAD. Disabled by default._
 
 Zoom into the battlefield with the **mouse wheel**, from 1x up to 2x in four steps.
 
-With HS2Engine (an `[HS2Engine]` section in the ini) or its AF release `Game_Dll.dll`, the zoom goes from 1x up to 3x in steps of 0.5x. With `SmoothZoom=on`, each wheel step moves smoothly, in 150 ms, and the middle button goes back to 1x the same way; without it, each step jumps. With `ZoomOnCursor=on`, the zoom in goes towards the cursor and the zoom out turns around the screen centre. Without it, a zoom out retraces the zoom in, so it reaches 1x without a slide. Every other game keeps the four steps up to 2x.
+With HS2Engine (an `[HS2Engine]` section in the ini) or its AF release `Game_Dll.dll`, the zoom goes from 1x up to 3x in steps of 0.25x. With `ZoomOut=on`, it also goes down to 0.9x, 0.8x and 0.7x. With `SmoothZoom=on`, each wheel step moves smoothly, in 150 ms, and the middle button goes back to 1x the same way; without it, each step jumps. With `ZoomOnCursor=on`, the zoom in goes towards the cursor and the zoom out turns around the screen centre. Without it, a zoom out retraces the zoom in, so it reaches 1x without a slide. Every other game keeps the four steps up to 2x.
 
 > ```ini
 > [Game]

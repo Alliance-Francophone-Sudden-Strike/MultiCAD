@@ -1570,7 +1570,7 @@ void moveStencilSurface(const S32 x, const S32 y, const S32 width, const S32 hei
 // reduces it into the locked DirectDraw surface (presented size). The reduction takes view
 // pixel (columns[x], rows[y]) for presented pixel (x, y): the UI scale (buildTaps) and the
 // zoomed world (scaleWorldToPresentation) write exactly those pixels, so both reach the
-// screen 1:1; only the world at the whole view (0.75x) is resampled.
+// screen 1:1; only the world at the whole view (0.7x) is resampled.
 namespace
 {
     struct ViewSamples

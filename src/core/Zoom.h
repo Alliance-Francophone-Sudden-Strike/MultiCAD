@@ -168,7 +168,7 @@ namespace Zoom
     constexpr int kMinScale = 4; // quarter units: 4 == 1x
     constexpr int kMaxScale = 8; // 8 == 2x, the upstream limit
     constexpr int kLimitScale = 12; // 12 == 3x, the HS2Engine limit
-    constexpr float kZoomOutScale = 0.5f; // HS2Engine view mode: the zoom-out limit
+    constexpr float kZoomOutScale = 0.7f; // HS2Engine view mode: the zoom-out limit
     constexpr int kReferenceFrameUs = 1'000'000 / 60;
     constexpr uint32_t kIndicatorHoldMs = 1500;
     constexpr uint32_t kIndicatorFadeMs = 250;
@@ -356,7 +356,7 @@ namespace Zoom
         int presentWidth() const { return presentW_; }
         int presentHeight() const { return presentH_; }
         bool animating() const { return animating_; }
-        // HS2Engine's zoom: 1x to 3x in steps of 0.5x; with `animate` ([Game] SmoothZoom) each
+        // HS2Engine's zoom: 1x to 3x in steps of 0.25x; with `animate` ([Game] SmoothZoom) each
         // step moves over kSmoothZoomMs, else it jumps. Off: 1x to 2x in steps of 0.25x that
         // jump (upstream).
         void setSmooth(bool hs2Zoom, bool animate = true)
@@ -364,14 +364,14 @@ namespace Zoom
             hs2Zoom_ = hs2Zoom;
             smooth_ = hs2Zoom && animate;
             maxScale_ = hs2Zoom ? kLimitScale : kMaxScale;
-            stepScale_ = hs2Zoom ? 2 : 1;
+            stepScale_ = 1;
             rebuildLevels();
             resetScale();
         }
         // HS2Engine view mode: the game draws a view `view` pixels wide for a screen `screen`
         // pixels wide (MultiCAD reduces it at present). The zoom then goes below 1x, down to
-        // the whole view: 0.5x for a view of screen / 0.5, with a step at 0.75x
-        // (a limit of 0.75x has a step at 0.875x instead).
+        // the whole view: 0.7x for a view of screen / 0.7, with steps at 0.9x and 0.8x
+        // (each only above the whole view; a capped view may stop higher).
         //
         // The game's view follows the zoom (requestedView): below 1x it is screen * 64 / scale,
         // at 1x and above the screen, at the origin of the frame. The battlefield (its FILD
@@ -1163,11 +1163,10 @@ namespace Zoom
             levels_.clear();
             if (hs2Zoom_ && fullFine_ < kMinFineScale)
             {
-                levels_.push_back(fullFine_);  // the whole view
-                if (fullFine_ < kMinFineScale * 3 / 4)
-                    levels_.push_back(kMinFineScale * 3 / 4);  // 0.75x
-                else if (fullFine_ < kMinFineScale * 7 / 8)
-                    levels_.push_back(kMinFineScale * 7 / 8);  // 0.875x
+                levels_.push_back(fullFine_);  // the whole view (0.7x)
+                for (int level : { 51, 58 })  // 0.8x, 0.9x (51.2 and 57.6 rounded)
+                    if (level > fullFine_)
+                        levels_.push_back(level);
             }
             for (int q = kMinScale; q <= maxScale_; q += stepScale_)
                 levels_.push_back(q * kFineSteps);

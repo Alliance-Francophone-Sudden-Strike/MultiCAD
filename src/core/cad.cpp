@@ -258,7 +258,7 @@ int GetViewOriginExport(int* x, int* y)
 struct ZoomIndicatorInfo
 {
     int size;
-    int count;     // the levels (notches), 0.5x .. 3x at 1080p
+    int count;     // the levels (notches), 0.7x .. 3x at 1080p
     int home;      // the 1x level's index
     int position;  // the shown scale on the levels, 256 for each level, 0 = the lowest
     int visible;   // [Game] ZoomIndicator / PersistentZoomIndicator, 1.5 s after a zoom change

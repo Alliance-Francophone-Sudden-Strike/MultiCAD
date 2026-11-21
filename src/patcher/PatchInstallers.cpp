@@ -128,7 +128,7 @@ bool InstallGamePatches(TargetState& state, uintptr_t base, size_t size, const s
     // the upstream steps.
     Zoom::GetState().setSmooth(GameDllHooks::hs2EngineGame(), Screen::GetSmoothZoom());
     // HS2Engine's zoom out ([Game] ZoomOut, off by default): the game draws a view of screen / 0.5
-    // and the renderer reduces it; the zoom then goes down to 0.5x. Off: 1x to 3x, no view mode.
+    // and the renderer reduces it; the zoom then goes down to 0.7x. Off: 1x to 3x, no view mode.
     Screen::SetViewScale(Screen::GetZoomOut() && GameDllHooks::hs2EngineGame() && version == GameVersion::HS_2 &&
         !state.patchEngine->skippedUnverified() && Zoom::GetState().mode() != Zoom::Mode::Off
             ? Zoom::kZoomOutScale : 1.0f);
