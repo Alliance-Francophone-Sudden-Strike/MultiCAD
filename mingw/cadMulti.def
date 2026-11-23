@@ -2,3 +2,4 @@ EXPORTS
     CADraw_Init
     SetUiScale
     GetZoomIndicator
+    GetZoomViewport

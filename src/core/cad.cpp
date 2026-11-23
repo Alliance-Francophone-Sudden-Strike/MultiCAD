@@ -236,6 +236,36 @@ int GetZoomIndicatorExport(ZoomIndicatorInfo* info)
     return 1;
 }
 
+// HS2Engine draws the strategic map itself (zoomed) and needs the view frame MultiCAD would
+// draw: the battlefield's part shown at the current zoom, in battlefield pixels from its
+// top-left corner, and the battlefield's size. `size` is the caller's sizeof(ZoomViewport);
+// fields may only be added. Zero when nothing is zoomed: the frame is the whole view.
+struct ZoomViewport
+{
+    int size;
+    int x, y, width, height;
+    int fullWidth, fullHeight;
+};
+
+int GetZoomViewportExport(ZoomViewport* v)
+{
+#pragma comment(linker, "/EXPORT:" "GetZoomViewport=" __FUNCDNAME__)
+
+    Zoom::State& zoom = Zoom::GetState();
+    if (!v || v->size < static_cast<int>(sizeof(ZoomViewport)) || zoom.mode() == Zoom::Mode::Off || !zoom.zoomed())
+        return 0;
+    const Zoom::Transform t = zoom.transform();
+    if (t.destination.width <= 0 || t.destination.height <= 0)
+        return 0;
+    v->x = t.source.x - t.destination.x;
+    v->y = t.source.y - t.destination.y;
+    v->width = t.source.width;
+    v->height = t.source.height;
+    v->fullWidth = t.destination.width;
+    v->fullHeight = t.destination.height;
+    return 1;
+}
+
 void* InitializeModule()
 {
 #pragma comment(linker, "/EXPORT:" "CADraw_Init=" __FUNCDNAME__)

@@ -20,6 +20,8 @@ extern "C" __declspec(dllexport) int SetUiScale(float scale, int logicalWidth, i
 
 struct ZoomIndicatorInfo;  // cad.cpp
 extern int GetZoomIndicatorExport(ZoomIndicatorInfo* info);
+struct ZoomViewport;  // cad.cpp
+extern int GetZoomViewportExport(ZoomViewport* v);
 
 /*
  * libstdc++'s default terminate handler demangles the exception type name to
@@ -39,4 +41,9 @@ void __verbose_terminate_handler()
 extern "C" __declspec(dllexport) int GetZoomIndicator(ZoomIndicatorInfo* info)
 {
     return GetZoomIndicatorExport(info);
+}
+
+extern "C" __declspec(dllexport) int GetZoomViewport(ZoomViewport* v)
+{
+    return GetZoomViewportExport(v);
 }
