@@ -206,6 +206,23 @@ int main()
     state.setPointer(10, 50);
     state.updatePan(90, 100, 1048);
     assert(state.transform().source.x == 10);
+    state.updatePan(90, 100, 1064, false); // no input (HS2Engine's strategic map shown): stays
+    assert(state.transform().source.x == 10);
+    state.setPanDirection(State::PanRight, true);
+    state.updatePan(90, 100, 1080, false);
+    assert(state.transform().source.x == 10);
+    state.setPanDirection(State::PanRight, false);
+    state.setPointer(105, 50); // the right edge
+    state.updatePan(90, 100, 1096, false);
+    assert(state.transform().source.x == 10);
+    state.updatePan(90, 100, 1112); // with input it pans again
+    assert(state.transform().source.x > 10);
+    state.setPointer(10, 50);
+    state.updatePan(90, 100, 1128);
+    state.updatePan(90, 100, 1144);
+    state.updatePan(90, 100, 1160);
+    state.updatePan(90, 100, 1176);
+    assert(state.transform().source.x == 10);
     assert(state.viewportOffsetX(50) == 0);
     state.markPresented();
     assert(state.presentedScale() == 5);

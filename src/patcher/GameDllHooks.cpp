@@ -1914,7 +1914,12 @@ void GameDllHooks::putOverCover(UiElementBase* cover, int left, int top, int rig
 void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
 {
     const uint32_t tick = GetTickCount();
-    Zoom::GetState().updatePan(data.cameraX, data.cameraY, tick);
+    // HS2Engine (and its CustomGameDLL release) keeps the camera still while the strategic map
+    // covers the screen; the crop does not pan under it either, as at 1x. Any other game dll,
+    // as upstream.
+    static const bool hs2Engine = hs2EngineGame();
+    Zoom::GetState().updatePan(data.cameraX, data.cameraY, tick,
+        !(hs2Engine && realScreenCover(data.uiElement, data.surfaceWidth, data.surfaceHeight)));
     UiElementBase* const cover = UIScale::Active()
         ? realScreenCover(data.uiElement, data.surfaceWidth, data.surfaceHeight) : nullptr;
     const bool uiListChanged = invalidateOnUiListChange(data, cover);

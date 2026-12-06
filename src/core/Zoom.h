@@ -442,7 +442,9 @@ namespace Zoom
             pointerY_ = y;
             pointerValid_ = true;
         }
-        void updatePan(int cameraX, int cameraY, uint32_t tick)
+        // input false: the arrows and the pointer at an edge do not pan (HS2Engine keeps the
+        // camera still under its strategic map, so the crop stays still there too).
+        void updatePan(int cameraX, int cameraY, uint32_t tick, bool input = true)
         {
             advanceScale(tick);
             advanceIndicatorAnimation(tick);
@@ -466,10 +468,10 @@ namespace Zoom
 
             const uint32_t elapsed = std::min<uint32_t>(tick - panTick_, 50);
             const int fallbackStep = std::max(1, static_cast<int>(elapsed / 2));
-            int horizontal = ((panDirections_ & PanRight) != 0) - ((panDirections_ & PanLeft) != 0);
-            int vertical = ((panDirections_ & PanDown) != 0) - ((panDirections_ & PanUp) != 0);
+            int horizontal = input ? ((panDirections_ & PanRight) != 0) - ((panDirections_ & PanLeft) != 0) : 0;
+            int vertical = input ? ((panDirections_ & PanDown) != 0) - ((panDirections_ & PanUp) != 0) : 0;
 
-            if (pointerValid_ && !dragging() &&
+            if (input && pointerValid_ && !dragging() &&
                 pointerX_ >= battlefield_.x && pointerX_ < battlefield_.x + battlefield_.width &&
                 pointerY_ >= battlefield_.y && pointerY_ < battlefield_.y + battlefield_.height)
             {
