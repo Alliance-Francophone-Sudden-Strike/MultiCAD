@@ -6,13 +6,13 @@
 
 ## How to play
 
-[![Fusion banner](./images/fusion-banner.png)](https://discord.gg/3r2dVBGt7A?utm_source=github)
+[![Fusion banner](./images/fusion-banner.png)](https://sudden-strike-alliance.fr/discord/)
 
 **Hidden Stroke 2 Fusion** but sharper. Zoom in mid-battle, track your groups, time every zeppelin capture.
 
 With HS2 Fusion, you'll also get improved historical accuracy and resilience for all units, better-tuned targeting priorities, and other enhancements that make the gameplay experience more realistic and enjoyable. Bring your friends. :)
 
-**[Join us on Discord!](https://discord.gg/3r2dVBGt7A?utm_source=github)**
+**[Join us on Discord!](https://sudden-strike-alliance.fr/discord/)**
 
 _You can also directly download the latest build from our [releases page](../../releases) and follow the installation instructions there. It should allow you to activate the zoom feature in almost any other Sudden Strike related mod._
 
@@ -73,15 +73,15 @@ With HS2Engine (an `[HS2Engine]` section in the ini) or its AF release `Game_Dll
 > Zoom=on
 > ```
 
-| Setting                   | Values                      | Default   | What it does                                          |
-| ------------------------- | --------------------------- | --------- | ----------------------------------------------------- |
-| `Zoom`                    | `on` / `off`                | `off`     | Enables the feature                                   |
-| `ZoomIndicator`           | `left` / `right` / `hidden` | `left`    | Where the level indicator sits                        |
-| `ZoomIndicatorShape`      | `squares` / `bars`          | `squares` | Indicator style                                       |
-| `ZoomIndicatorScale`      | `1`–`3`, steps of `0.25`    | `1`       | Bigger indicator for high resolutions                 |
-| `PersistentZoomIndicator` | `on` / `off`                | `off`     | Keeps the indicator visible while zoomed in           |
-| `InvertZoom`              | `on` / `off`                | `off`     | Reverses the wheel direction                          |
-| `ZoomOnCursor`            | `on` / `off`                | `off`     | Zooms towards the cursor instead of the screen centre |
+| Setting                   | Values                      | Default   | What it does                                            |
+| ------------------------- | --------------------------- | --------- | ------------------------------------------------------- |
+| `Zoom`                    | `on` / `off`                | `off`     | Enables the feature                                     |
+| `ZoomIndicator`           | `left` / `right` / `hidden` | `left`    | Where the level indicator sits                          |
+| `ZoomIndicatorShape`      | `squares` / `bars`          | `squares` | Indicator style                                         |
+| `ZoomIndicatorScale`      | `1`–`3`, steps of `0.25`    | `1`       | Bigger indicator for high resolutions                   |
+| `PersistentZoomIndicator` | `on` / `off`                | `off`     | Keeps the indicator visible while zoomed in             |
+| `InvertZoom`              | `on` / `off`                | `off`     | Reverses the wheel direction                            |
+| `ZoomOnCursor`            | `on` / `off`                | `off`     | Zooms towards the cursor instead of the screen centre   |
 | `SmoothZoom`              | `on` / `off`                | `off`     | HS2Engine only: each zoom step moves instead of jumping |
 
 Example configuration:
@@ -132,9 +132,9 @@ _Added by this AF version of the MultiCAD, with HS2Engine._
 
 HS2Engine lays out the in-game UI elements (the panels, the status strip, the dialogs) on a smaller logical screen, and the renderer maps it to the real screen. The battlefield and the strategic map keep their size. The key is in the `[Game]` section of the ini that HS2Engine reads:
 
-| Key       | Values                           | Default | Effect                                           |
-| --------- | -------------------------------- | ------- | ------------------------------------------------ |
-| `UIScale` | `1` to the screen size / 800 × 600 | `1`     | Bigger UI elements for high resolutions          |
+| Key       | Values                             | Default | Effect                                  |
+| --------- | ---------------------------------- | ------- | --------------------------------------- |
+| `UIScale` | `1` to the screen size / 800 × 600 | `1`     | Bigger UI elements for high resolutions |
 
 > ```ini
 > [Game]
