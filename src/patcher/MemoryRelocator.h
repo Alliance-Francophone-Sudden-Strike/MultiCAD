@@ -5,6 +5,7 @@
 #include <format>
 #endif
 
+#include "KnownGapSites.h"
 #include "PatchTypes.h"
 #include "util.h"
 
@@ -89,7 +90,7 @@ public:
         // Exclude obviously invalid reloc section
         if (mod.relocSize < 0x100 || !patchByRelocs(mod, textBase, textSize, out))
         {
-            if (!patchByScan(mod, textBase, textSize, out))
+            if (!patchByKnownSites(mod, textBase, textSize, out) && !patchByScan(mod, textBase, textSize, out))
             {
                 revert(out);
                 return false;
@@ -231,6 +232,44 @@ private:
         OutputDebugStringA(std::format("Patched {} refs via .reloc.\n", patched).c_str());
 #endif
 
+        return true;
+    }
+
+    // The scan below takes any dword after a known opcode whose value, less
+    // the load base, falls in a gap. A constant is not an address, and whether
+    // one matches depends on the base: at 0x02010000, `shl ecx,4` at +0x23E43
+    // reads as a gap address. The same dll was then patched differently on two
+    // machines, and a network game lost its synchronisation. For the SS2 v2.2
+    // image the sites are known: each must hold a gap address after a known
+    // opcode, or this is another image and the scan runs as before.
+    static bool patchByKnownSites(const ModuleInfo& mod, uintptr_t textBase, size_t textSize, const RelocationHandle& h)
+    {
+        size_t idx{};
+        uintptr_t newPtr{};
+        for (uint32_t rva : kSs22GapSites)
+        {
+            const uintptr_t at = mod.base + rva;
+            if (at < textBase + 2 || at + sizeof(uint32_t) > textBase + textSize
+                || !isPossibleVariablePattern(reinterpret_cast<const uint8_t*>(at))
+                || !inOldGap(*reinterpret_cast<const uint32_t*>(at), mod.base, h, idx, newPtr))
+                return false;
+        }
+
+        DWORD oldProtect{};
+        if (!VirtualProtect(reinterpret_cast<void*>(textBase), textSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+            return false;
+        for (uint32_t rva : kSs22GapSites)
+        {
+            auto* pVal = reinterpret_cast<uint32_t*>(mod.base + rva);
+            inOldGap(*pVal, mod.base, h, idx, newPtr);
+            *pVal = static_cast<uint32_t>(newPtr);
+        }
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(textBase), textSize);
+        VirtualProtect(reinterpret_cast<void*>(textBase), textSize, oldProtect, &oldProtect);
+
+#ifdef _DEBUG
+        OutputDebugStringA(std::format("Patched {} known globals.\n", kSs22GapSites.size()).c_str());
+#endif
         return true;
     }
 
