@@ -6,11 +6,11 @@
 
 ## How to play
 
-[![Fusion banner](./images/fusion-banner.png)](https://sudden-strike-alliance.fr/discord/)
+[![Revolution banner](./images/revolution-banner.png)](https://sudden-strike-alliance.fr/revolution/)
 
-**Hidden Stroke 2 Fusion** but sharper. Zoom in mid-battle, track your groups, time every zeppelin capture.
+**Sudden Strike** but modernized with a widescreen menu, AI players, new settings and a brand-new multiplayer lobby.
 
-With HS2 Fusion, you'll also get improved historical accuracy and resilience for all units, better-tuned targeting priorities, and other enhancements that make the gameplay experience more realistic and enjoyable. Bring your friends. :)
+With Sudden Strike Revolution, you'll also get improved historical accuracy and resilience for all units, better-tuned targeting priorities, and other enhancements that make the gameplay experience more realistic and enjoyable. Bring your friends. :)
 
 **[Join us on Discord!](https://sudden-strike-alliance.fr/discord/)**
 
