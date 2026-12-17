@@ -14,8 +14,6 @@ With Sudden Strike Revolution, you'll also get improved historical accuracy and 
 
 **[Join us on Discord!](https://sudden-strike-alliance.fr/discord/)**
 
-_You can also directly download the latest build from our [releases page](../../releases) and follow the installation instructions there. It should allow you to activate the zoom feature in almost any other Sudden Strike related mod._
-
 ## AF MultiCAD feature support
 
 The zoom feature has been confirmed to work in **Sudden Strike 2**, **Hidden Stroke 2**, **Resource War 2.4**, **Europe 2015**, **Sudden Strike Gold HD v1.2** (de, en, fr, ru) with live testing. **Resource War 2.3**, **Black Sea**, **Black Gold**, **Sudden Strike Gold (en)** should also work, but have not been fully tested yet.
