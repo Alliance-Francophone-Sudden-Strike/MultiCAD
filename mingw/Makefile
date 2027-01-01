@@ -66,7 +66,7 @@ GCC_LIBDIR := $(dir $(shell $(CXX) -print-libgcc-file-name))
 SRC_FILES := $(shell find $(SRCDIR) -type f 2>/dev/null)
 
 .DEFAULT_GOAL := all
-.PHONY: all mt clean test zoom-render-test import-hooks-test analyze-dll-test prep
+.PHONY: all mt clean test scaled-ui-test import-hooks-test analyze-dll-test prep
 all: bin/cadMulti_mt.dll bin/cadMulti.dll
 mt:  bin/cadMulti_mt.dll
 
@@ -108,7 +108,7 @@ bin/cadMulti.dll: $(OBJS) $(RES)
 
 # LoadLibrary smoke test under Wine. Runs from bin/ so cadMulti.dll finds its
 # sidecar runtime DLLs (mirrors dropping everything into the game folder).
-test: uiscale-test import-hooks-test zoom-render-test all analyze-dll-test
+test: uiscale-test import-hooks-test scaled-ui-test all analyze-dll-test
 	@i686-w64-mingw32-gcc -m32 -O2 $(HERE)loadtest.c -o bin/loadtest.exe
 	@cd bin && for d in cadMulti_mt.dll cadMulti.dll; do \
 	    echo "== $$d =="; WINEDEBUG=-all wine loadtest.exe "$$d" || exit 1; \
@@ -118,10 +118,10 @@ test: uiscale-test import-hooks-test zoom-render-test all analyze-dll-test
 # AnalyzeDll fingerprints game DLLs by hashing their .text section; the Python
 # side re-derives the same hash independently. Feeds it real PEs plus a
 # truncated and a non-PE file to cover the reject paths.
-bin/analyze_dll_test.exe: ../tests/analyze_dll_test.cpp obj/patcher/DllVersionDetector.o obj/core/util.o obj/core/GameIni.o
+bin/analyze_dll_test.exe: ../tests/analyze_dll_test.cpp obj/patcher/DllVersionDetector.o obj/core/util.o obj/core/GameIni.o obj/core/Log.o
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) -fno-access-control $< $(GEN)/patcher/DllVersionDetector.cpp \
-	    $(GEN)/core/util.cpp $(GEN)/core/GameIni.cpp -o $@ -static -static-libgcc -static-libstdc++ \
+	    $(GEN)/core/util.cpp $(GEN)/core/GameIni.cpp $(GEN)/core/Log.cpp -o $@ -static -static-libgcc -static-libstdc++ \
 	    -Wl,-Bstatic -lstdc++ -lpthread $(LDLIBS) -lcrypt32
 
 analyze-dll-test: bin/analyze_dll_test.exe bin/cadMulti.dll
@@ -143,14 +143,13 @@ bin/import_hooks_test.exe: ../tests/import_hooks_test.cpp $(SRCDIR)/patcher/Impo
 import-hooks-test: bin/import_hooks_test.exe
 	WINEDEBUG=-all wine $<
 
-# Exercise the actual composition hook and sprite renderer under Wine.
-bin/zoom_render_test.exe: private CXXFLAGS += $(HOT_CXXFLAGS)
-bin/zoom_render_test.exe: ../tests/zoom_render_test.cpp $(OBJS)
+# The interface scale and the resolutions, with the real renderer, under Wine.
+bin/scaled_ui_test.exe: ../tests/scaled_ui_test.cpp $(OBJS)
 	@mkdir -p bin
-	$(CXX) $(CXXFLAGS) -UNDEBUG -fno-access-control -static -static-libgcc -static-libstdc++ \
-	    $< $(OBJS) -o $@ -Wl,-Bstatic -lstdc++ -lpthread $(LDLIBS)
+	$(CXX) $(CXXFLAGS) -fno-access-control -static -static-libgcc -static-libstdc++ \
+	    $< $(filter-out %/ScaledUi.o,$(OBJS)) -o $@ -Wl,-Bstatic -lstdc++ -lpthread $(LDLIBS)
 
-zoom-render-test: bin/zoom_render_test.exe
+scaled-ui-test: bin/scaled_ui_test.exe
 	WINEDEBUG=-all wine $<
 
 clean:
