@@ -4,6 +4,8 @@
 #include "cad.h"
 #include "CodeEdit.h"
 #include "GameIni.h"
+#include "Hs2Engine.h"
+#include "ScaledUi.h"
 #include "ScreenConfig.h"
 #include "UIFilter.h"
 #include "ZoomLayouts.h"
@@ -23,6 +25,8 @@ static constexpr double kDefaultZoomIn = 2.0;
 static constexpr double kMaxZoomIn = 4.0;
 static constexpr double kDefaultZoomOut = 2.0;
 static constexpr double kMaxZoomOut = 4.0;
+static constexpr double kLeastHs2Zoom = 1.5;
+static constexpr DWORD kIndicatorMs = 1500;
 static constexpr int kDefaultZoomSteps = 4;
 static constexpr int kMaxZoomSteps = 8;
 static constexpr int kWheelNotch = WHEEL_DELTA;
@@ -59,7 +63,12 @@ struct ZoomUiElement
     S32 bottom;
     const ZoomEventArea* area;
     S32 type;
+    S32 unknown24[3];
+    const Pixel* sprites;
+    S32 stride;
 };
+
+static_assert(offsetof(ZoomUiElement, sprites) == 0x30);
 
 static_assert(offsetof(ZoomUiElement, type) == 0x20);
 
@@ -101,6 +110,12 @@ namespace
         int minLevel{ 0 };
         int maxLevel{ 0 };
         bool sharp{ true };
+        bool inverted{ false };
+
+        // For HS2Engine's indicator.
+        bool indicator{ true };
+        bool indicatorRight{ false };
+        bool indicatorPersistent{ false };
     };
 
     struct Game
@@ -169,6 +184,9 @@ namespace
     struct Frame
     {
         bool recompose{ false };
+
+        // Screen parts to draw again, whatever the copies.
+        std::vector<ZoomRect> marks;
         std::vector<ZoomRect> ui;
         std::vector<ZoomRect> lastUi;
 
@@ -185,6 +203,9 @@ namespace
         int mapDepth{ 0 };
         int wheelDelta{ 0 };
         int pendingNotches{ 0 };
+        bool pendingHome{ false };
+        bool used{ false };
+        DWORD usedAt{ 0 };
     };
 
     // What the patched game code reads and calls instead of its own: it outlives an uninstall.
@@ -266,7 +287,8 @@ static bool overBattlefield(const int x, const int y)
         if ((area->flags & kAreaDisabled) || GetUIFilter().shouldIgnoreByTag(area->tag))
             continue;
 
-        if (x < area->x || y < area->y || x >= area->x + area->width || y >= area->y + area->height)
+        const UIScale::Rect r = ScaledUi::AreaRect(area->tag, area->x, area->y, area->width, area->height);
+        if (x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height)
             continue;
 
         if (area->tag != kBattlefieldTag)
@@ -458,20 +480,47 @@ static T readNumber(const char* const key, const T fallback)
     return error == std::errc{} ? result : fallback;
 }
 
+static std::string readLower(const char* const key)
+{
+    std::string value = GameIni::Read("Game", key);
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+static bool readSwitch(const char* const key)
+{
+    const std::string value = readLower(key);
+    return value == "on" || value == "1";
+}
+
 static Settings readSettings()
 {
     Settings s;
 
-    const double zoomIn = readNumber("ZoomIn", kDefaultZoomIn);
+    double zoomIn = readNumber("ZoomIn", kDefaultZoomIn);
+    double zoomOut = readNumber("ZoomOut", kDefaultZoomOut);
+
+    // HS2Engine's players cannot turn the zoom off: the same for everyone in a match.
+    if (Hs2Engine::IsGame())
+    {
+        if (!(zoomIn >= kLeastHs2Zoom))
+            zoomIn = kDefaultZoomIn;
+        if (!(zoomOut >= kLeastHs2Zoom))
+            zoomOut = kDefaultZoomOut;
+    }
+
     s.zoomIn = zoomIn >= 1.0 ? std::min(zoomIn, kMaxZoomIn) : 1.0;
-    const double zoomOut = readNumber("ZoomOut", kDefaultZoomOut);
     s.zoomOut = zoomOut >= 1.0 ? std::min(zoomOut, kMaxZoomOut) : 1.0;
     s.steps = std::clamp(readNumber("ZoomSteps", kDefaultZoomSteps), 1, kMaxZoomSteps);
 
-    std::string filter = GameIni::Read("Game", "ZoomFilter");
-    std::transform(filter.begin(), filter.end(), filter.begin(),
-                   [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    s.sharp = filter != "smooth";
+    s.sharp = readLower("ZoomFilter") != "smooth";
+    s.inverted = readSwitch("InvertZoom");
+
+    const std::string indicator = readLower("ZoomIndicator");
+    s.indicator = indicator != "hidden" && indicator != "off";
+    s.indicatorRight = indicator == "right";
+    s.indicatorPersistent = readSwitch("PersistentZoomIndicator");
 
     // The last notch reaches ZoomIn or ZoomOut exactly.
     s.maxLevel = static_cast<int>(std::ceil(std::log2(s.zoomIn) * s.steps - 1e-6));
@@ -574,6 +623,14 @@ static void viewSize(const int level, S32& width, S32& height)
         height = std::max<S32>(std::lround(Screen::height_ * zoom / 8) * 8, (Screen::height_ + 7) & ~7);
         width = std::max<S32>(std::lround(static_cast<double>(height) * Screen::width_ / Screen::height_ / 16) * 16,
                               (Screen::width_ + 15) & ~15);
+
+        // Exactly the buffers' size (2x out of 1920x1080) leaves no room for the cell more
+        // the game draws: a cell less, and the level stays in reach.
+        if (Hs2Engine::IsGame() && height == static_cast<S32>(Graphics::kMaxHeight) && height > Screen::height_)
+        {
+            height -= kCellHeight;
+            width = std::min<S32>(width, static_cast<S32>(Graphics::kMaxWidth) - kCellWidth);
+        }
         return;
     }
 
@@ -682,14 +739,16 @@ static bool zoomOutFits(const int level)
 
 static void applyPendingZoom()
 {
-    if (g_input.pendingNotches == 0)
+    if (g_input.pendingNotches == 0 && !g_input.pendingHome)
         return;
 
     const int notches = g_input.pendingNotches;
+    const bool home = g_input.pendingHome;
     g_input.pendingNotches = 0;
+    g_input.pendingHome = false;
 
     LiveZoom::IsActive();
-    int level = std::clamp(g_view.level + notches, g_settings.minLevel, g_settings.maxLevel);
+    int level = home ? 0 : std::clamp(g_view.level + notches, g_settings.minLevel, g_settings.maxLevel);
     while (level < 0 && !zoomOutFits(level))
         ++level;
 
@@ -708,11 +767,59 @@ static void applyPendingZoom()
     setLevel(level, anchorX, anchorY);
 }
 
-// Away from the user zooms in. Finer wheels add up to whole notches.
-bool LiveZoom::OnWheel(const int delta)
+// HS2Engine's own screens take the wheel and the middle button over them, and a selection box
+// that is open keeps its corner.
+static bool takesZoomInput()
 {
-    if (!g_installed || delta == 0)
+    if (!Hs2Engine::IsGame())
+        return true;
+
+    if (((GetKeyState(VK_LBUTTON) | GetKeyState(VK_RBUTTON)) & 0x8000) != 0
+        || !overBattlefield(*g_game.mouseX, *g_game.mouseY))
         return false;
+
+    g_input.used = true;
+    g_input.usedAt = GetTickCount();
+    return true;
+}
+
+void LiveZoom::OnMiddleClick()
+{
+    if (!g_installed || !Hs2Engine::IsGame() || !takesZoomInput())
+        return;
+
+    g_input.wheelDelta = 0;
+    g_input.pendingNotches = 0;
+    g_input.pendingHome = true;
+}
+
+bool LiveZoom::GetIndicator(Indicator& info)
+{
+    if (!g_installed || !Hs2Engine::IsGame() || info.size < static_cast<int>(sizeof(Indicator)))
+        return false;
+
+    int lowest = g_settings.minLevel;
+    while (lowest < 0 && !zoomOutFits(lowest))
+        ++lowest;
+
+    const int level = IsActive() ? g_view.level : 0;
+    const bool recent = g_input.used && GetTickCount() - g_input.usedAt < kIndicatorMs;
+    info.count = g_settings.maxLevel - lowest + 1;
+    info.home = -lowest;
+    info.position = (level - lowest) * 256;
+    info.visible = g_settings.indicator && (recent || (g_settings.indicatorPersistent && level != 0));
+    info.right = g_settings.indicatorRight;
+    return true;
+}
+
+// Away from the user zooms in. Finer wheels add up to whole notches.
+bool LiveZoom::OnWheel(int delta)
+{
+    if (!g_installed || delta == 0 || !takesZoomInput())
+        return false;
+
+    if (g_settings.inverted)
+        delta = -delta;
 
     if (g_input.wheelDelta != 0 && (g_input.wheelDelta > 0) != (delta > 0))
         g_input.wheelDelta = 0;
@@ -747,6 +854,24 @@ void LiveZoom::NoteCopy(const int left, const int top, const int right, const in
         g_frame.copies.push_back({ left, top, right + 1, bottom + 1 });
 }
 
+void LiveZoom::MarkScreen(const int left, const int top, const int right, const int bottom)
+{
+    if (IsActive())
+        g_frame.marks.push_back({ left, top, right + 1, bottom + 1 });
+}
+
+// The in-game menu's click targets have no picture: the decor behind them is what shows.
+static bool hasPicture(const ZoomUiElement* const e)
+{
+    return !Hs2Engine::IsGame() || (e->sprites && e->stride >= e->right - e->left + 1);
+}
+
+static ZoomRect screenRect(const ZoomUiElement* const e)
+{
+    const UIScale::Rect r = ScaledUi::ElementRect(reinterpret_cast<const ScaledUi::Element*>(e));
+    return { r.x, r.y, r.x + r.width, r.y + r.height };
+}
+
 static void collectInterface(std::vector<ZoomRect>& rects)
 {
     rects.clear();
@@ -754,15 +879,16 @@ static void collectInterface(std::vector<ZoomRect>& rects)
     int guard = 512;
     for (const ZoomUiElement* e = *g_game.uiElements; e && guard > 0; e = e->link8, --guard)
     {
-        if ((e->area && e->area->tag == kBattlefieldTag) || GetUIFilter().shouldIgnore(e->type))
+        if ((e->area && e->area->tag == kBattlefieldTag) || GetUIFilter().shouldIgnore(e->type) || !hasPicture(e))
             continue;
 
+        const ZoomRect screen = screenRect(e);
         const ZoomRect r
         {
-            std::max(e->left, 0),
-            std::max(e->top, 0),
-            std::min(e->right + 1, Screen::width_),
-            std::min(e->bottom + 1, Screen::height_),
+            std::max(screen.left, 0),
+            std::max(screen.top, 0),
+            std::min(screen.right, Screen::width_),
+            std::min(screen.bottom, Screen::height_),
         };
 
         if (r.left < r.right && r.top < r.bottom)
@@ -906,7 +1032,13 @@ static ZoomPicture worldPicture()
 static bool markShrink(const ZoomPicture& picture, const bool all)
 {
     g_shrink.prepare(picture);
-    collectDecor(g_frame.decor);
+
+    // Scaled, ScaledUi draws the decor and marks where it was.
+    if (UIScale::Active())
+        g_frame.decor.clear();
+    else
+        collectDecor(g_frame.decor);
+
     if (all)
     {
         g_shrink.markAll();
@@ -915,6 +1047,9 @@ static bool markShrink(const ZoomPicture& picture, const bool all)
 
     for (const ZoomRect& r : g_frame.copies)
         g_shrink.markPicture(r);
+
+    for (const ZoomRect& r : g_frame.marks)
+        g_shrink.markScreen(r);
 
     for (const ZoomRect& r : g_frame.decorShown)
         g_shrink.markScreen(r);
@@ -949,7 +1084,7 @@ void LiveZoom::EndWorld(const bool copied)
     refreshNearMouse();
 
     const bool all = shifted || g_frame.recompose || g_frame.ui != g_frame.lastUi;
-    if (!copied && !all)
+    if (!copied && !all && g_frame.marks.empty())
         return;
 
     U8* const screen = static_cast<U8*>(g_moduleState->surface.renderer);
@@ -957,7 +1092,9 @@ void LiveZoom::EndWorld(const bool copied)
     const ZoomPicture picture = worldPicture();
     const bool shrink = g_view.level < 0;
 
-    if (shrink && !markShrink(picture, all))
+    const bool draws = !shrink || markShrink(picture, all);
+    g_frame.marks.clear();
+    if (!draws)
         return;
 
     restoreCursorBackground(screen, pitch);
@@ -965,7 +1102,8 @@ void LiveZoom::EndWorld(const bool copied)
         g_shrink.draw(picture, screen, pitch, g_frame.ui);
     else
         g_stretch.draw(picture, g_settings.sharp, screen, pitch, g_frame.ui);
-    drawDecor(screen, pitch, g_frame.ui);
+    if (!UIScale::Active())
+        drawDecor(screen, pitch, g_frame.ui);
 
     if (shrink)
         g_frame.decorShown.swap(g_frame.decor);

@@ -2,8 +2,11 @@
 #include "GameDllHooks.h"
 #include "UiFilter.h"
 #include "GameIni.h"
+#include "Hs2Engine.h"
 #include "PlayerColours.h"
 #include "LiveZoom.h"
+#include "ScaledUi.h"
+#include "renderer.h"
 #include "types.h"
 
 #include <bit>
@@ -1349,7 +1352,14 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
     // Zoomed, LiveZoom draws the decor on the screen at its size, not into the map picture.
     const bool zoomed = LiveZoom::IsActive();
 
-    for (UIRenderElement* uiObj = zoomed ? nullptr : data.uiRenderElem; uiObj; uiObj = uiObj->prev)
+    // At another interface scale, ScaledUi draws the decor and the elements over the map.
+    const bool scaled = UIScale::Active() && g_moduleState->surface.renderer != NULL;
+    if (scaled)
+        ScaledUi::BeginFrame(data);
+    else if (zoomed && Hs2Engine::IsGame())
+        beginOffscreenFrame();
+
+    for (UIRenderElement* uiObj = zoomed || scaled ? nullptr : data.uiRenderElem; uiObj; uiObj = uiObj->prev)
     {
         if (GetUIFilter().shouldIgnoreDecor(uiObj->type))
             continue;
@@ -1408,6 +1418,8 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
 
             if (redirected)
                 LiveZoom::NoteCopy(gd.alignX, gd.alignY, gd.allowX, gd.allowY);
+            else if (scaled)
+                ScaledUi::NoteCopy(gd.alignX, gd.alignY, gd.allowX, gd.allowY);
         } while (sub_10056530(div16Ptr, &gd));
     }
 
@@ -1428,6 +1440,9 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
 
     if (redirected)
         LiveZoom::EndWorld(copied);
+
+    if (scaled)
+        ScaledUi::EndFrame();
 }
 
 
@@ -3655,7 +3670,8 @@ void GameDllHooks::readStrategicMapFromFile(UiStrategicMapElement* mapData, cons
 
         delete[] mapBuffer;
 
-        if (viewWidth < screenWidth)
+        // HS2Engine's own map handler knows where the picture is.
+        if (viewWidth < screenWidth && !Hs2Engine::IsGame())
             hookStrategicMapClick(mapData);
 
         mapData->isMapLoaded = 1;
@@ -3945,6 +3961,12 @@ void GameDllHooks::drawUiElement(UiElementBase* self, const DrawUiElementData& d
     auto const sub_79950 = data.fn_79950;
     auto const sub_98410 = data.fn_98410;
 
+    if (ScaledUi::Scaled(self))
+    {
+        ScaledUi::TakeTiles(self, data);
+        return;
+    }
+
     GameData v6{};
 
     v6.mask = 0xFF;
@@ -3960,10 +3982,15 @@ void GameDllHooks::drawUiElement(UiElementBase* self, const DrawUiElementData& d
     v6.x = tileX;
     v6.y = tileY;
 
+    const bool cover = self->sprites && ScaledUi::IsCover(self);
+
     if (sub_79900(dword_103B708, &v6))
     {
         do
         {
+            if (cover)
+                ScaledUi::PutOverCover(self, v6.alignX, v6.alignY, v6.allowX, v6.allowY);
+
             sub_98410(v6.alignX - self->leftX, v6.alignY - self->topY, v6.allowX - v6.alignX + 1, v6.allowY - v6.alignY + 1, self->leftX, self->topY, &self->sprites);
         } while (sub_79950(dword_103B708, &v6));
     }
@@ -3974,6 +4001,13 @@ void GameDllHooks::calculateClosedArea(UiElementBase* self, const CalculateClose
     if (GetUIFilter().shouldIgnore(self->type) || LiveZoom::IsActive())
         return;
 
+    // A scaled element closes nothing. Closing clears the map's marks over the tiles, and
+    // aircraft are drawn into the main surface every frame, whatever the marks: under a closed
+    // tile they were never erased, and the copies came out from under the panel as a trail.
+    // The map is presented under the element, which is drawn whole over it on each frame.
+    if (ScaledUi::Scaled(self))
+        return;
+
     data.fn_794B0(data.dword_103CF10, 30, self->leftX, self->topY, self->rightX, self->bottomY);
 }
 
@@ -3981,6 +4015,8 @@ int  __declspec(noinline) __fastcall GameDllHooks::calculateCursorType(UiElement
 {
     if (GetUIFilter().shouldIgnore(self->type))
         return 0;
+
+    ScaledUi::MapPoint(self, x, y);
 
     if (self->forced)
     {
@@ -4028,8 +4064,7 @@ static void areaEventPoint(const int tag, const int left, const int top, int& x,
     if (tag == 'FILD')
         LiveZoom::ToView(x, y);
 
-    x -= left;
-    y -= top;
+    ScaledUi::ToArea(tag, left, top, x, y);
 }
 
 void GameDllHooks::dispatchMouseButtonEvent(const DispatchMouseButtonEventData& data)
@@ -4049,14 +4084,13 @@ void GameDllHooks::dispatchMouseButtonEvent(const DispatchMouseButtonEventData& 
 
         int left = area->x;
         int top = area->y;
-        int right = left + area->width;
-        int bottom = top + area->height;
+        const UIScale::Rect r = ScaledUi::AreaRect(area->tag, left, top, area->width, area->height);
 
         bool isInside =
-            mouseX >= left &&
-            mouseY >= top &&
-            mouseX < right &&
-            mouseY < bottom;
+            mouseX >= r.x &&
+            mouseY >= r.y &&
+            mouseX < r.x + r.width &&
+            mouseY < r.y + r.height;
 
         if (!isInside)
             continue;
@@ -4096,20 +4130,19 @@ void GameDllHooks::dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data
 
         int left = area->x;
         int top = area->y;
-        int right = left + area->width;
-        int bottom = top + area->height;
+        const UIScale::Rect r = ScaledUi::AreaRect(area->tag, left, top, area->width, area->height);
 
         bool wasInside =
-            data.prevMouseX >= left &&
-            data.prevMouseY >= top &&
-            data.prevMouseX < right &&
-            data.prevMouseY < bottom;
+            data.prevMouseX >= r.x &&
+            data.prevMouseY >= r.y &&
+            data.prevMouseX < r.x + r.width &&
+            data.prevMouseY < r.y + r.height;
 
         bool isInside =
-            data.mouseX >= left &&
-            data.mouseY >= top &&
-            data.mouseX < right &&
-            data.mouseY < bottom;
+            data.mouseX >= r.x &&
+            data.mouseY >= r.y &&
+            data.mouseX < r.x + r.width &&
+            data.mouseY < r.y + r.height;
 
         if (wasInside && !isInside && (area->flags & UI_MOUSE_LEAVE))
         {
@@ -4139,20 +4172,19 @@ void GameDllHooks::dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data
 
         int left = area->x;
         int top = area->y;
-        int right = left + area->width;
-        int bottom = top + area->height;
+        const UIScale::Rect r = ScaledUi::AreaRect(area->tag, left, top, area->width, area->height);
 
         bool wasInside =
-            data.prevMouseX >= left &&
-            data.prevMouseY >= top &&
-            data.prevMouseX < right &&
-            data.prevMouseY < bottom;
+            data.prevMouseX >= r.x &&
+            data.prevMouseY >= r.y &&
+            data.prevMouseX < r.x + r.width &&
+            data.prevMouseY < r.y + r.height;
 
         bool isInside =
-            data.mouseX >= left &&
-            data.mouseY >= top &&
-            data.mouseX < right &&
-            data.mouseY < bottom;
+            data.mouseX >= r.x &&
+            data.mouseY >= r.y &&
+            data.mouseX < r.x + r.width &&
+            data.mouseY < r.y + r.height;
 
         if (!isInside)
             continue;
@@ -4213,6 +4245,14 @@ static int uiToggleKey()
     return key;
 }
 
+// Alt alone, or AltGr (right Alt, which Windows reports with Ctrl). Asked at the key: an Alt
+// released while another window had the focus sends no WM_SYSKEYUP here.
+static bool altOnly()
+{
+    const auto down = [](const int key) { return (GetKeyState(key) & 0x8000) != 0; };
+    return down(VK_MENU) && !down(VK_SHIFT) && (!down(VK_CONTROL) || down(VK_RMENU));
+}
+
 int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const DispatchWndMessageData& data)
 {
     const int a2 = data.a2;
@@ -4236,8 +4276,6 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
     auto const dispatchMouseMoveEvent = data.dispatchMouseMoveEvent;
     auto const writeEventToRingBuffer = data.writeEventToRingBuffer;
     auto const multiByteToWideCharOr = data.multiByteToWideCharOr;
-
-    static bool altPressed = false;
 
     DWORD tick;
 
@@ -4333,6 +4371,10 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
             LiveZoom::OnWheel(GET_WHEEL_DELTA_WPARAM(static_cast<WPARAM>(a3)));
             break;
 
+        case WM_MBUTTONDOWN:
+            LiveZoom::OnMiddleClick();
+            break;
+
         default:
             break;
         }
@@ -4351,10 +4393,7 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
                 writeEventToRingBuffer('/UTF', a3 + 0x1000000, *mouseX, *mouseY);
 
             // Alt + UIToggleKey toggles the UI
-            if (a3 == VK_MENU)
-                altPressed = true;
-
-            if (altPressed && a3 == uiToggleKey())
+            if (altOnly() && a3 == uiToggleKey())
             {
                 bool newState = !GetUIFilter().isEnabled();
                 GetUIFilter().setEnabled(newState);
@@ -4420,9 +4459,6 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
             writeEventToRingBuffer('/KBD', a3 + 512, *mouseX, *mouseY);
             if (data.multiByteToWideCharOr)
                 writeEventToRingBuffer('/UTF', a3 + 0x2000000, *mouseX, *mouseY);
-
-            if (a3 == VK_MENU)
-                altPressed = false;
 
             break;
         }

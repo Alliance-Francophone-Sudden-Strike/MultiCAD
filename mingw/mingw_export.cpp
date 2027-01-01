@@ -11,7 +11,15 @@ extern "C" __declspec(dllexport) void* CADraw_Init(void)
     return InitializeModule();
 }
 
+#include "LiveZoom.h"
+
+extern int GetZoomIndicatorExport(LiveZoom::Indicator* info);
 extern int SetUiScaleExport(float scale, int logicalWidth, int logicalHeight);
+
+extern "C" __declspec(dllexport) int GetZoomIndicator(LiveZoom::Indicator* info)
+{
+    return GetZoomIndicatorExport(info);
+}
 
 extern "C" __declspec(dllexport) int SetUiScale(float scale, int logicalWidth, int logicalHeight)
 {

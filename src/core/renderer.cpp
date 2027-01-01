@@ -13,6 +13,7 @@
 #include "PlayerColours.h"
 #include "UIFilter.h"
 #include "ScaledPresenter.h"
+#include "Hs2Engine.h"
 
 #include <emmintrin.h>
 #include <cctype>
@@ -25,6 +26,21 @@
 #endif
 
 RendererState g_rendererState;
+VanishCapture g_vanishCapture;
+
+// A vanishing pixel: `blended` with what is under it, or `pixel` and its level when
+// g_vanishCapture takes it.
+static inline void putVanishing(Pixel* at, Pixel pixel, Pixel blended, S32 level)
+{
+    const VanishCapture& c = g_vanishCapture;
+    if (c.levels && *at == c.key && at >= c.base && static_cast<size_t>(at - c.base) < c.count)
+    {
+        *at = pixel;
+        c.levels[at - c.base] = static_cast<U8>(level);
+    }
+    else
+        *at = blended;
+}
 
 // Windowed and borderless render here and blit on unlock: they never change the
 // display mode, so the primary is the 32 bit desktop and the blit converts. Not in
@@ -324,8 +340,10 @@ bool initDxInstance(const HWND hwnd, const bool fullscreen)
         return false;
     }
 
-    // "[Game] Borderless=0" keeps the exclusive mode.
-    g_borderless = fullscreen && GameIni::Read("Game", "Borderless") != "0";
+    // "[Game] Borderless=0" keeps the exclusive mode. So does no line for HS2Engine: it ships
+    // with the cnc-ddraw wrapper, which scales the exclusive mode itself and crops this one.
+    const std::string borderless = GameIni::Read("Game", "Borderless");
+    g_borderless = fullscreen && (borderless.empty() ? !Hs2Engine::Detect() : borderless != "0");
     g_scaling = readScaling();
 
     if (dxFailed(g_moduleState->directX.instance->SetCooperativeLevel(hwnd,
@@ -1962,8 +1980,59 @@ static void CALLBACK presentTimerProc(HWND, UINT, UINT_PTR, DWORD)
 }
 
 // 0x10002970
+// The surface beginOffscreenFrame stands in for.
+static struct
+{
+    std::vector<Pixel> pixels;
+    void* renderer{ nullptr };
+    U32 pitch{ 0 };
+    S32 width{ 0 };
+    S32 height{ 0 };
+} g_offscreen;
+
+bool beginOffscreenFrame()
+{
+    if (g_offscreen.renderer || g_moduleState->surface.renderer == NULL)
+        return false;
+
+    const S32 width = Screen::width_;
+    const S32 height = Screen::height_;
+    g_offscreen.pixels.resize(static_cast<size_t>(width) * height);
+
+    const U8* const source = static_cast<const U8*>(g_moduleState->surface.renderer);
+    for (S32 y = 0; y < height; ++y)
+        std::memcpy(&g_offscreen.pixels[static_cast<size_t>(y) * width],
+                    source + static_cast<size_t>(y) * g_moduleState->pitch, width * sizeof(Pixel));
+
+    g_offscreen.renderer = g_moduleState->surface.renderer;
+    g_offscreen.pitch = g_moduleState->pitch;
+    g_offscreen.width = width;
+    g_offscreen.height = height;
+    g_moduleState->surface.renderer = g_offscreen.pixels.data();
+    g_moduleState->pitch = static_cast<U32>(width * sizeof(Pixel));
+    return true;
+}
+
+static void finishOffscreenFrame()
+{
+    if (!g_offscreen.renderer)
+        return;
+
+    U8* const target = static_cast<U8*>(g_offscreen.renderer);
+    for (S32 y = 0; y < g_offscreen.height; ++y)
+        std::memcpy(target + static_cast<size_t>(y) * g_offscreen.pitch,
+                    &g_offscreen.pixels[static_cast<size_t>(y) * g_offscreen.width],
+                    g_offscreen.width * sizeof(Pixel));
+
+    g_moduleState->surface.renderer = g_offscreen.renderer;
+    g_moduleState->pitch = g_offscreen.pitch;
+    g_offscreen.renderer = nullptr;
+}
+
 void unlockDxSurface()
 {
+    finishOffscreenFrame();
+
     if (isExclusiveFullScreen())
     {
         g_moduleState->directX.surface->Unlock(NULL);
@@ -8091,7 +8160,7 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
                                 const DoublePixel res = ((DoublePixel)sx[i] << 16) | sx[i];
                                 const DoublePixel mask = g_rendererState.sprite.colorMask & (((g_rendererState.sprite.colorMask & res) * vanishLevel) >> 5);
 
-                                sx[i] = (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16)));
+                                putVanishing(&sx[i], pixel, (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16))), vanishLevel);
                             }
                         }
 
@@ -8102,7 +8171,7 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
 
                         for (ptrdiff_t i = 0; i < availCount; ++i)
                         {
-                            const U8 indx = pixels->pixels[0];
+                            const U8 indx = pixels->pixels[skip + i];
                             const Pixel pixel = palette[indx];
 
                             const DoublePixel res2 = ((DoublePixel)pixel << 16) | pixel;
@@ -8111,7 +8180,7 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
                             const DoublePixel res = ((DoublePixel)sx[i] << 16) | sx[i];
                             const DoublePixel mask = g_rendererState.sprite.colorMask & (((g_rendererState.sprite.colorMask & res) * vanishLevel) >> 5);
 
-                            sx[i] = (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16)));
+                            putVanishing(&sx[i], pixel, (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16))), vanishLevel);
                         }
 
                         pixels = (ImagePaletteSpritePixel*)((Addr)pixels + sizeof(ImagePaletteSpritePixel) + (count - 1) * sizeof(pixels->pixels));

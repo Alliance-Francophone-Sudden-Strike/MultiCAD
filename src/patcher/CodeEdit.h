@@ -52,6 +52,14 @@ public:
              stub ? branchBytes(kJmp, place, reinterpret_cast<const void*>(stub)) : Bytes{});
     }
 
+    // These instructions. A call to `ours` takes the place of all of them.
+    void call(const uintptr_t place, const std::span<const U8> game, void(__cdecl* const ours)())
+    {
+        Bytes code = branchBytes(kCall, place, reinterpret_cast<const void*>(ours));
+        code.resize(game.size(), kNop);
+        edit(place, { game.begin(), game.end() }, std::move(code));
+    }
+
     // Everything named so far is what the game has, and could be written.
     bool ok() const { return ok_; }
 
@@ -95,6 +103,7 @@ private:
 
     static constexpr U8     kCall = 0xE8;
     static constexpr U8     kJmp = 0xE9;
+    static constexpr U8     kNop = 0x90;
     static constexpr size_t kBranchSize = 5;
 
     U8* address(const uintptr_t place) const { return reinterpret_cast<U8*>(module_.base + place); }

@@ -6,6 +6,7 @@
 #include "ProfileBase.h"
 #include "LdrNotification.h"
 #include "GameDllHooks.h"
+#include "Hs2Engine.h"
 #include "Log.h"
 
 #include <memory>
@@ -103,6 +104,12 @@ public:
 
         for (const FeatureSpec& feature : profile.features())
         {
+            if (Hs2Engine::Replaces(feature.name))
+            {
+                Log::Write("%s: off, HS2Engine has its own", feature.name);
+                continue;
+            }
+
             CodeEdit code(mod, globals);
             const char* const state = feature.install(code);
             Log::Write("%s: %s", feature.name, state);

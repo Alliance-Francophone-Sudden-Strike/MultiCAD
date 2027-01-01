@@ -2,6 +2,7 @@
 #include "PatchInstallers.h"
 #include "AudioHelper.h"
 #include "GameModuleNames.h"
+#include "Hs2Engine.h"
 #include "ProfileOverride.h"
 #include "UIFilter.h"
 #include "UIScale.h"
@@ -106,6 +107,7 @@ bool InstallGamePatches(TargetState& state, uintptr_t base, size_t size, const s
 
     CursorMapping::Install(module.base);
 
+    Hs2Engine::Detect();
     GameDllHooks::init(module.base);
     state.patchEngine.emplace(
         std::make_unique<MemoryRelocator>(),
@@ -136,6 +138,7 @@ bool UninstallGamePatches(TargetState& state)
     }
 
     LiveZoom::Uninstall();
+    UIScale::Allow(false);
     GameDllHooks::shutdown();
 
     GetUIFilter().setEnabled(true);

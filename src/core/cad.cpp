@@ -5,6 +5,7 @@
 #include "GameModuleNames.h"
 #include "ProfileOverride.h"
 #include "UIScale.h"
+#include "LiveZoom.h"
 
 static ModuleStateLong  g_moduleStateLong;
 static ModuleStateShort g_moduleStateShort;
@@ -204,6 +205,14 @@ int SetUiScaleExport(float /*scale*/, int logicalWidth, int logicalHeight)
 
     UIScale::Set(logicalWidth, logicalHeight, Screen::width_, Screen::height_);
     return UIScale::Active();
+}
+
+// HS2Engine draws the zoom indicator as a UI element. Zero for any other game dll.
+int GetZoomIndicatorExport(LiveZoom::Indicator* info)
+{
+#pragma comment(linker, "/EXPORT:" "GetZoomIndicator=" __FUNCDNAME__)
+
+    return info && LiveZoom::GetIndicator(*info);
 }
 
 void* InitializeModule()

@@ -580,7 +580,7 @@ struct GameTag {};
 
 class GameDllHooks : public DllHooksBase<GameTag>
 {
-private:
+public: // for ScaledUi.h
 
 #pragma region Helper_Structs
 

@@ -44,7 +44,7 @@ SRCS := main.cpp mingw_export.cpp \
         patcher/MenuDllHooks.cpp patcher/PatchInstallers.cpp \
         patcher/AutoSave.cpp patcher/LeavePause.cpp patcher/LiveZoom.cpp patcher/LoadingNames.cpp \
         patcher/LoadingPause.cpp patcher/RouterSearch.cpp patcher/SavedSeats.cpp patcher/SaveMessage.cpp \
-        patcher/SaveNames.cpp patcher/ViewPacing.cpp \
+        patcher/SaveNames.cpp patcher/ScaledUi.cpp patcher/ViewPacing.cpp \
         stats/LobbyNotifier.cpp stats/MatchStatsReader.cpp stats/OutcomeHook.cpp stats/StatsReporter.cpp \
         ui/UIFilter.cpp ui/ResolutionVerifier.cpp ui/ResolutionDialog.cpp
 OBJS := $(addprefix obj/,$(SRCS:.cpp=.o))

@@ -8,6 +8,7 @@
 #include "OutcomeHook.h"
 #include "SaveMessage.h"
 #include "SavedSeats.h"
+#include "ScaledUi.h"
 #include "SaveNames.h"
 #include "ViewPacing.h"
 #include "ZoomLayouts.h"
@@ -92,7 +93,7 @@ inline const std::array features_game_ss_gold_fr
     LiveZoom::Feature(kZoomGoldFr),
 };
 
-// v2.2, Hidden Stroke 2, FMRM and Gulf War.
+// v2.2, FMRM and Gulf War.
 inline const std::array features_game_ss_2_v2_2
 {
     Stats::OutcomeFeature({ 0x46D10, 0xA2930, 0xDD54F0, 0x892FB0, 0x106E9D0, 0x106F05C, 0x142378, 46 }),
@@ -108,6 +109,25 @@ inline const std::array features_game_ss_2_v2_2
         0x84324, 0x84361, 0x843A3, &SaveNames::SavedRegisters::ebp, 0x1C8, 0x2C, 0xBC, false
     }),
     LiveZoom::Feature(kZoomSs2),
+};
+
+// Hidden Stroke 2: the same game code, with HS2Engine's interface scale.
+inline const std::array features_game_hs_2
+{
+    Stats::OutcomeFeature({ 0x46D10, 0xA2930, 0xDD54F0, 0x892FB0, 0x106E9D0, 0x106F05C, 0x142378, 46 }),
+    ViewPacing::Feature({ 0xB23A1, 0x97D40, 0x97E8A, 0x9D3D0 }),
+    AutoSave::Feature({
+        0x7FAA6, 0x80540, 0xDD5580, 0xDD54F8, 0xABC37, 0x83360, 0x106F6B0, 0x106F67C, 0x106F6AC, 0xDD5BBA,
+        0x892FB0
+    }),
+    AutoSave::DropFeature({ 0x80471, 0x7F6A0, 0xB7150, 0x7AC70, 0xDD4FF0 }),
+    LoadingNames::Feature({ 0xC2588, 0xC2768, 0x7C8D0, 0x106F644, 0xFB5C4 }),
+    LoadingPause::Feature({ 0xCA0F0, 0xC2320, 0x106F6B0 }),
+    SaveNames::Feature({
+        0x84324, 0x84361, 0x843A3, &SaveNames::SavedRegisters::ebp, 0x1C8, 0x2C, 0xBC, false
+    }),
+    LiveZoom::Feature(kZoomSs2),
+    ScaledUi::Feature({ 0x103B6E8, 0x980EE, 0xA12F0, 0xDD54F0, 0xB2920, 0x106C848, 0x106E850, 0x106E860 }),
 };
 
 inline const std::array features_game_ss_rw_v2_3

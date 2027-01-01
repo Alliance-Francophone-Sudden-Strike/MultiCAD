@@ -35,6 +35,27 @@ namespace LiveZoom
     bool BeginWorld();
     void EndWorld(bool copied);
 
+    // The screen part, right and bottom included, gets the picture again at the next EndWorld.
+    void MarkScreen(int left, int top, int right, int bottom);
+
+    // HS2Engine draws the zoom indicator. `size` is the caller's sizeof(Indicator); fields may
+    // only be added.
+    struct Indicator
+    {
+        int size;
+        int count;     // the levels in reach, the lowest first
+        int home;      // the 1x level's index
+        int position;  // the zoom on the levels, 256 for each, 0 = the lowest
+        int visible;   // [Game] ZoomIndicator, PersistentZoomIndicator, 1.5 s after a zoom input
+        int right;     // [Game] ZoomIndicator=right
+    };
+
+    // False for any other game dll.
+    bool GetIndicator(Indicator& info);
+
+    // Back to 1x, over the battlefield. HS2Engine only.
+    void OnMiddleClick();
+
     // Each copy between them, in view pixels, right and bottom included.
     void NoteCopy(int left, int top, int right, int bottom);
 }

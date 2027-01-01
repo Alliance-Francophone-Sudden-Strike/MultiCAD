@@ -34,6 +34,19 @@ struct Surfaces
     Pixel stencil[Graphics::kMaxWidth * (Graphics::kMaxHeight + 1)];  // 0x1031e5d0   // Stencil buffer. Used for calculating frame depth for units, buildings, trees, poles
 };
 
+// While `levels` is set (the interface scale's decoration pass, ScaledUi.cpp),
+// drawVanishingUiSprite draws a pixel that lands on `key` in its full colour and keeps its
+// vanish level in levels[pixel - base]: the pass blends it with the world, not with the key.
+struct VanishCapture
+{
+    const Pixel* base = nullptr;
+    U8* levels = nullptr;
+    size_t count = 0;
+    Pixel key = 0;
+};
+
+extern VanishCapture g_vanishCapture;
+
 struct Outline
 {
     OutlintDrawOption   options;                // 0x1001d55c       // Which rectangle sides to draw
@@ -543,6 +556,13 @@ bool lockDxSurface();
  * @return None.
  */
 void unlockDxSurface();
+
+/**
+ * The locked surface is on screen while a frame is made, so what is drawn there in several
+ * layers blinks. From this call to the unlock, drawing goes to a copy, put back in one go.
+ * False, and nothing changes, if the surface is not locked or the copy is already in use.
+ */
+bool beginOffscreenFrame();
 
 // 0x10002990
 /**

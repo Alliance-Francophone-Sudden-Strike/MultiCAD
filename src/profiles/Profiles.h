@@ -153,7 +153,7 @@ using Profile_HS_2 = GameVersionProfile<
     relocs_game_ss_2_v2_2,
     hooks_game_ss_2_v2_2<GameVersion::SS_2>,
     patches_game_ss_2_v2_2,
-    features_game_ss_2_v2_2,
+    features_game_hs_2,
     relocs_empty,
     hooks_menu_hs,
     patches_menu_ss_2_v2_2,

@@ -118,6 +118,8 @@
     <ClInclude Include="patcher\DllVersionDetector.h" />
     <ClInclude Include="patcher\GameModuleNames.h" />
     <ClInclude Include="patcher\GameDllHooks.h" />
+    <ClInclude Include="patcher\ScaledUi.h" />
+    <ClInclude Include="patcher\Hs2Engine.h" />
     <ClInclude Include="patcher\GameGlobals.h" />
     <ClInclude Include="patcher\PlayerColours.h" />
     <ClInclude Include="patcher\ViewPacing.h" />
@@ -172,6 +174,7 @@
     <ClCompile Include="patcher\DllMonitor.cpp" />
     <ClCompile Include="patcher\DllVersionDetector.cpp" />
     <ClCompile Include="patcher\GameDllHooks.cpp" />
+    <ClCompile Include="patcher\ScaledUi.cpp" />
     <ClCompile Include="patcher\ViewPacing.cpp" />
     <ClCompile Include="patcher\AutoSave.cpp" />
     <ClCompile Include="patcher\LiveZoom.cpp" />
