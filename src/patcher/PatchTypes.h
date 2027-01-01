@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -17,12 +18,6 @@ struct HookSpec
 {
     uintptr_t targetRva;
     uintptr_t detour;
-    uint8_t opcode{ 0xE9 }; // jmp rel32
-    size_t overwriteSize{ 5 };
-    uintptr_t expectedCallee{ 0 };
-    uintptr_t expectedOperandRva{ 0 };
-
-    bool verified() const { return expectedCallee != 0 || expectedOperandRva != 0; }
 };
 
 struct PatchSpec
@@ -74,6 +69,18 @@ struct RelocateGapSpec
     size_t      newSize;
 };
 
+class CodeEdit;
+
+// A fix or an addition the game can do without. It is checked against the game's code, left out
+// on its own where that differs, and has its line in the log.
+struct FeatureSpec
+{
+    const char* name;
+
+    // Returns what to log: "on", or "off, " and why.
+    std::function<const char*(CodeEdit& code)> install;
+};
+
 enum class DllType
 {
     Game,
@@ -93,6 +100,7 @@ constexpr const wchar_t* ToDllName(DllType type)
 {
     switch (type)
     {
+    // Not "game_dll"/"menu_dll": FMRM loads n2Game_FMRM.dll, Truth of War game.dll and menu.dll.
     case DllType::Game: return L"game";
     case DllType::Menu: return L"menu";
     case DllType::GameGulfWar: return L"gulfwar_gm";

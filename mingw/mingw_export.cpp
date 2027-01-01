@@ -18,11 +18,6 @@ extern "C" __declspec(dllexport) int SetUiScale(float scale, int logicalWidth, i
     return SetUiScaleExport(scale, logicalWidth, logicalHeight);
 }
 
-struct ZoomIndicatorInfo;  // cad.cpp
-extern int GetZoomIndicatorExport(ZoomIndicatorInfo* info);
-struct ZoomViewport;  // cad.cpp
-extern int GetZoomViewportExport(ZoomViewport* v);
-
 /*
  * libstdc++'s default terminate handler demangles the exception type name to
  * print it, pulling ~48KB of cp-demangle.o into the static build. A DLL loaded
@@ -38,12 +33,20 @@ void __verbose_terminate_handler()
 }
 }
 
-extern "C" __declspec(dllexport) int GetZoomIndicator(ZoomIndicatorInfo* info)
-{
-    return GetZoomIndicatorExport(info);
-}
+/*
+ * Only looked up when a smaller picture is scaled (core/ScaledPresenter.cpp). An import
+ * would load Direct3D 11 into every game, next to cnc-ddraw's own renderer.
+ */
+#include <d3d11.h>
 
-extern "C" __declspec(dllexport) int GetZoomViewport(ZoomViewport* v)
+extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
+    IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
+    const D3D_FEATURE_LEVEL* levels, UINT levelCount, UINT sdk, const DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** swapChain, ID3D11Device** device, D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context)
 {
-    return GetZoomViewportExport(v);
+    static const auto create = reinterpret_cast<decltype(&D3D11CreateDeviceAndSwapChain)>(
+        GetProcAddress(LoadLibraryW(L"d3d11.dll"), "D3D11CreateDeviceAndSwapChain"));
+    return create ? create(adapter, type, software, flags, levels, levelCount, sdk, desc, swapChain, device,
+                           level, context)
+                  : E_NOTIMPL;
 }

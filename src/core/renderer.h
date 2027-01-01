@@ -27,43 +27,6 @@ enum SpriteType
     SPRITE_TYPE_ANIMATION = 0xA9,
 };
 
-enum FrameStatsPhase
-{
-    FRAME_STATS_WORLD,
-    FRAME_STATS_ZOOM,
-    FRAME_STATS_PRESENT,
-    FRAME_STATS_UNLOCK,
-    FRAME_STATS_FRAME,
-    FRAME_STATS_GAME
-};
-
-extern bool g_frameStats;
-LONGLONG frameStatsStart();
-void frameStatsAdd(FrameStatsPhase phase, LONGLONG start);
-int framePeriodUs();
-
-extern void (*g_surfaceRegionRepair)(int left, int top, int right, int bottom);
-extern void (*g_surfacePresentRepair)();
-extern bool g_surfaceRepairSuppressed;
-
-// While `levels` is set (the UI scale's decoration pass, GameDllHooks::composeScaledDecor),
-// drawVanishingUiSprite draws a pixel that lands on `key` in its full colour and keeps its
-// vanish level in levels[pixel - base]: the pass blends it with the world, not with the key.
-struct VanishCapture
-{
-    const Pixel* base = nullptr;
-    U8* levels = nullptr;
-    size_t count = 0;
-    Pixel key = 0;
-};
-extern VanishCapture g_vanishCapture;
-
-inline void RepairSurfaceRegion(int left, int top, int right, int bottom)
-{
-    if (g_surfaceRegionRepair && !g_surfaceRepairSuppressed)
-        g_surfaceRegionRepair(left, top, right, bottom);
-}
-
 struct Surfaces
 {
     Pixel main[Graphics::kMaxWidth * (Graphics::kMaxHeight + 1)];     // 0x1001d588   // Main buffer. Contains the final image. Used for dynamic objects like units, explosions
@@ -220,6 +183,23 @@ void setPixelColorMasks(const U32 r, const U32 g, const U32 b);
  * @return False if failed, true on success.
  */
 bool initWindowDxSurface(const S32 width, const S32 height);
+
+/**
+ * Where borderless fullscreen shows the picture, for mapping the cursor.
+ *
+ * @param view Picture rectangle in screen coordinates.
+ * @param width Width of the picture the game draws.
+ * @param height Height of the picture the game draws.
+ *
+ * @return False if not in borderless fullscreen.
+ */
+bool getBorderlessView(RECT& view, S32& width, S32& height);
+
+/**
+ * Presents a frame the game wrote and unlocked itself, past unlockDxSurface:
+ * the menus copy video frames that way. Does nothing in the exclusive mode.
+ */
+void presentExternalFrame();
 
 
 
@@ -634,9 +614,6 @@ bool copyMainSurfaceToRenderer(S32 x, S32 y, S32 width, S32 height);
  * @return None.
  */
 void copyMainSurfaceToRendererWithWarFog(const S32 x, const S32 y, const S32 width, const S32 height);
-
-void scaleWorldToPresentation(const Pixel* world, int worldPitch, Pixel* destination, int destinationPitch,
-                              const Zoom::Transform& transform, Pixel* scratch);
 
 // 0x10002fb0
 /**

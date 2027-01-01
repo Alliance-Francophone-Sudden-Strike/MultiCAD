@@ -206,66 +206,6 @@ int SetUiScaleExport(float /*scale*/, int logicalWidth, int logicalHeight)
     return UIScale::Active();
 }
 
-// HS2Engine draws the zoom indicator as a UI element. The first call stops MultiCAD's own
-// indicator. `size` is the caller's sizeof(ZoomIndicatorInfo); fields may only be added.
-// Zero for any other game dll (no HS2Engine zoom): MultiCAD keeps its indicator.
-struct ZoomIndicatorInfo
-{
-    int size;
-    int count;     // the levels (notches), 1x .. 2x
-    int home;      // the 1x level's index
-    int position;  // the shown scale on the levels, 256 for each level, 0 = the lowest
-    int visible;   // [Game] ZoomIndicator / PersistentZoomIndicator, 1.5 s after a zoom change
-    int right;     // [Game] ZoomIndicator=right
-};
-
-int GetZoomIndicatorExport(ZoomIndicatorInfo* info)
-{
-#pragma comment(linker, "/EXPORT:" "GetZoomIndicator=" __FUNCDNAME__)
-
-    Zoom::State& zoom = Zoom::GetState();
-    if (!info || info->size < static_cast<int>(sizeof(ZoomIndicatorInfo)) || !zoom.hs2Zoom() ||
-        zoom.mode() == Zoom::Mode::Off)
-        return 0;
-    zoom.setEngineIndicator(true);
-    info->count = zoom.levelCount();
-    info->home = zoom.homeLevel();
-    info->position = zoom.levelPosition256();
-    info->visible = zoom.indicatorVisible(GetTickCount()) ? 1 : 0;
-    info->right = zoom.indicatorAnchor() == Zoom::IndicatorAnchor::Right ? 1 : 0;
-    return 1;
-}
-
-// HS2Engine draws the strategic map itself (zoomed) and needs the view frame MultiCAD would
-// draw: the battlefield's part shown at the current zoom, in battlefield pixels from its
-// top-left corner, and the battlefield's size. `size` is the caller's sizeof(ZoomViewport);
-// fields may only be added. Zero when nothing is zoomed: the frame is the whole view.
-struct ZoomViewport
-{
-    int size;
-    int x, y, width, height;
-    int fullWidth, fullHeight;
-};
-
-int GetZoomViewportExport(ZoomViewport* v)
-{
-#pragma comment(linker, "/EXPORT:" "GetZoomViewport=" __FUNCDNAME__)
-
-    Zoom::State& zoom = Zoom::GetState();
-    if (!v || v->size < static_cast<int>(sizeof(ZoomViewport)) || zoom.mode() == Zoom::Mode::Off || !zoom.zoomed())
-        return 0;
-    const Zoom::Transform t = zoom.transform();
-    if (t.destination.width <= 0 || t.destination.height <= 0)
-        return 0;
-    v->x = t.source.x - t.destination.x;
-    v->y = t.source.y - t.destination.y;
-    v->width = t.source.width;
-    v->height = t.source.height;
-    v->fullWidth = t.destination.width;
-    v->fullHeight = t.destination.height;
-    return 1;
-}
-
 void* InitializeModule()
 {
 #pragma comment(linker, "/EXPORT:" "CADraw_Init=" __FUNCDNAME__)

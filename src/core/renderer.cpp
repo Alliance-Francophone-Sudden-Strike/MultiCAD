@@ -1,19 +1,21 @@
 ﻿#include "pch.h"
 #include "cad.h"
 #include "renderer.h"
-#include "Zoom.h"
-#include "Parallel.h"
 #include "ResolutionVerifier.h"
 
+#include "CrashDump.h"
 #include "DllVersionDetector.h"
+#include "Log.h"
 #include "PatchEngine.h"
 #include "ProfileFactory.h"
 #include "MemoryRelocator.h"
 #include "CodePatcher.h"
+#include "PlayerColours.h"
 #include "UIFilter.h"
+#include "ScaledPresenter.h"
 
-#include <atomic>
-#include <cstdio>
+#include <emmintrin.h>
+#include <cctype>
 
 #ifdef _DEBUG
 #include <format>
@@ -23,55 +25,278 @@
 #endif
 
 RendererState g_rendererState;
-VanishCapture g_vanishCapture;
 
-// A vanishing pixel: `blended` with what is under it, or `pixel` and its level when
-// g_vanishCapture takes it.
-static inline void putVanishing(Pixel* at, Pixel pixel, Pixel blended, S32 level)
-{
-    const VanishCapture& c = g_vanishCapture;
-    if (c.levels && *at == c.key && at >= c.base && static_cast<size_t>(at - c.base) < c.count)
-    {
-        *at = pixel;
-        c.levels[at - c.base] = static_cast<U8>(level);
-    }
-    else
-        *at = blended;
-}
-
-// Windowed renders here and blits on unlock: it never changes the display mode,
-// so the primary is the 32 bit desktop and the blit converts. Not in
+// Windowed and borderless render here and blit on unlock: they never change the
+// display mode, so the primary is the 32 bit desktop and the blit converts. Not in
 // ModuleStateBase - the game indexes that structure by offset.
 static LPDIRECTDRAWSURFACE g_windowedSurface = nullptr;
+static S32 g_windowedSurfaceWidth = 0;
+static S32 g_windowedSurfaceHeight = 0;
+
+// The desktop primary these present to. directX.surface is g_windowedSurface instead,
+// the 16 bit surface of the game's size that it gets in the exclusive mode: the menus
+// lock it directly to copy video frames into.
+static LPDIRECTDRAWSURFACE g_primarySurface = nullptr;
+
+// Fullscreen as a window covering the monitor. The game still sees isFullScreen:
+// the exclusive 16 bit mode costs a software conversion on every unlock.
+static bool g_borderless = false;
+
+// "[Game] Scaling": how a picture of another size than its place on screen is shown.
+enum class Scaling { Smooth, Sharp, Stretch };
+
+static Scaling g_scaling = Scaling::Smooth;
+
+static Scaling readScaling()
+{
+    std::string value = GameIni::Read("Game", "Scaling");
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (value == "sharp")
+        return Scaling::Sharp;
+
+    if (value == "stretch")
+        return Scaling::Stretch;
+
+    // SmoothScaling=0 is the older spelling of Scaling=stretch.
+    if (value.empty() && GameIni::Read("Game", "SmoothScaling") == "0")
+        return Scaling::Stretch;
+
+    return Scaling::Smooth;
+}
+
+static bool isExclusiveFullScreen()
+{
+    return g_moduleState->isFullScreen && !g_borderless;
+}
+
+// The game can unlock hundreds of times a second, but the display shows one frame
+// per refresh: blit at most once per refresh, and a skipped frame on the next
+// unlock or the timer.
+static constexpr UINT_PTR kPresentTimerId = 0x4D43;
+static LONGLONG g_presentInterval = 0;
+static LONGLONG g_lastPresent = 0;
+static bool g_presentPending = false;
+
+static void CALLBACK presentTimerProc(HWND, UINT, UINT_PTR, DWORD);
+
+static LONGLONG queryCounter()
+{
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+}
+
+// A little under the refresh period, so a game that syncs to it is never held back.
+static LONGLONG getPresentInterval()
+{
+    MONITORINFOEXA monitor;
+    ZeroMemory(&monitor, sizeof(MONITORINFOEXA));
+    monitor.cbSize = sizeof(MONITORINFOEXA);
+    GetMonitorInfoA(MonitorFromWindow(g_moduleState->hwnd, MONITOR_DEFAULTTOPRIMARY), &monitor);
+
+    DEVMODEA mode;
+    ZeroMemory(&mode, sizeof(DEVMODEA));
+    mode.dmSize = sizeof(DEVMODEA);
+
+    DWORD hz = 60;
+    if (EnumDisplaySettingsA(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+        hz = mode.dmDisplayFrequency;
+
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart * 9 / (10 * static_cast<LONGLONG>(hz));
+}
+
+// The surface scaled to fit the client area, centred, in screen coordinates.
+static RECT getBorderlessRect()
+{
+    RECT client;
+    ZeroMemory(&client, sizeof(RECT));
+    GetClientRect(g_moduleState->hwnd, &client);
+
+    S32 width = client.right;
+    S32 height = MulDiv(width, g_windowedSurfaceHeight, g_windowedSurfaceWidth);
+    if (height > client.bottom)
+    {
+        height = client.bottom;
+        width = MulDiv(height, g_windowedSurfaceWidth, g_windowedSurfaceHeight);
+    }
+
+    RECT rect;
+    SetRect(&rect, (client.right - width) / 2, (client.bottom - height) / 2,
+            (client.right + width) / 2, (client.bottom + height) / 2);
+
+    POINT origin;
+    ZeroMemory(&origin, sizeof(POINT));
+    ClientToScreen(g_moduleState->hwnd, &origin);
+    OffsetRect(&rect, origin.x, origin.y);
+
+    return rect;
+}
+
+// The picture the bars were last filled around; empty after the surfaces change.
+static RECT g_barsPicture = {};
+
+// Black bars around a picture with another aspect ratio than the screen. GDI fills them:
+// a color fill Blt on the primary returns DD_OK but never reaches the screen.
+static void fillBorderlessBars(const RECT& picture)
+{
+    if (EqualRect(&picture, &g_barsPicture))
+        return;
+
+    RECT client;
+    ZeroMemory(&client, sizeof(RECT));
+    GetClientRect(g_moduleState->hwnd, &client);
+
+    POINT origin;
+    ZeroMemory(&origin, sizeof(POINT));
+    ClientToScreen(g_moduleState->hwnd, &origin);
+
+    RECT inner = picture;
+    OffsetRect(&inner, -origin.x, -origin.y);
+
+    const RECT bars[] =
+    {
+        { client.left, client.top, inner.left, client.bottom },
+        { inner.right, client.top, client.right, client.bottom },
+        { inner.left, client.top, inner.right, inner.top },
+        { inner.left, inner.bottom, inner.right, client.bottom },
+    };
+
+    const HDC dc = GetDC(g_moduleState->hwnd);
+    if (!dc)
+        return;
+
+    for (const RECT& bar : bars)
+    {
+        if (!IsRectEmpty(&bar))
+            FillRect(dc, &bar, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    }
+
+    ReleaseDC(g_moduleState->hwnd, dc);
+    g_barsPicture = picture;
+}
+
+bool getBorderlessView(RECT& view, S32& width, S32& height)
+{
+    if (!g_borderless || !g_moduleState || !g_moduleState->hwnd
+        || g_windowedSurfaceWidth <= 0 || g_windowedSurfaceHeight <= 0)
+        return false;
+
+    view = getBorderlessRect();
+    width = g_windowedSurfaceWidth;
+    height = g_windowedSurfaceHeight;
+    return true;
+}
+
+// Mouse messages carry window coordinates, which the game takes as its own like
+// GetCursorPos: map them onto the picture too.
+static WNDPROC g_gameWndProc = nullptr;
+static HWND g_subclassedHwnd = NULL;
+
+static LRESULT CALLBACK borderlessWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    RECT view;
+    S32 width, height;
+    if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && getBorderlessView(view, width, height))
+    {
+        POINT point;
+        point.x = GET_X_LPARAM(lParam);
+        point.y = GET_Y_LPARAM(lParam);
+
+        // The wheel messages are already in screen coordinates.
+        if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL)
+            ClientToScreen(hwnd, &point);
+
+        const LONG x = std::clamp<LONG>(MulDiv(point.x - view.left, width, view.right - view.left), 0, width - 1);
+        const LONG y = std::clamp<LONG>(MulDiv(point.y - view.top, height, view.bottom - view.top), 0, height - 1);
+        lParam = MAKELPARAM(x, y);
+    }
+
+    // Repainted or resized: the bars may hold anything, fill them on the next present.
+    if (msg == WM_PAINT || msg == WM_SIZE || msg == WM_ACTIVATEAPP)
+        SetRectEmpty(&g_barsPicture);
+
+    return IsWindowUnicode(hwnd)
+        ? CallWindowProcW(g_gameWndProc, hwnd, msg, wParam, lParam)
+        : CallWindowProcA(g_gameWndProc, hwnd, msg, wParam, lParam);
+}
+
+static void subclassBorderlessWindow(const HWND hwnd)
+{
+    if (hwnd == NULL || hwnd == g_subclassedHwnd)
+        return;
+
+    const WNDPROC previous = IsWindowUnicode(hwnd)
+        ? reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(borderlessWndProc)))
+        : reinterpret_cast<WNDPROC>(SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(borderlessWndProc)));
+
+    if (previous != NULL && previous != borderlessWndProc)
+    {
+        g_gameWndProc = previous;
+        g_subclassedHwnd = hwnd;
+    }
+}
+
+// Fullscreen kept the cursor on the screen; borderless keeps it on the picture.
+// A clip the game set itself is left alone, and the cursor is freed while the
+// game is not in front.
+static RECT g_cursorClip;
+
+static void releaseBorderlessCursorClip()
+{
+    RECT current;
+    GetClipCursor(&current);
+
+    if (!IsRectEmpty(&g_cursorClip) && EqualRect(&current, &g_cursorClip))
+        ClipCursor(NULL);
+
+    SetRectEmpty(&g_cursorClip);
+}
+
+static void updateBorderlessCursorClip(const RECT& picture)
+{
+    if (GetForegroundWindow() != g_moduleState->hwnd)
+    {
+        releaseBorderlessCursorClip();
+        return;
+    }
+
+    RECT current;
+    GetClipCursor(&current);
+
+    // Not clipped at all means clipped to the whole virtual screen.
+    const S32 left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const S32 top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+
+    RECT screen;
+    SetRect(&screen, left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN), top + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+    const bool ours = !IsRectEmpty(&g_cursorClip) && EqualRect(&current, &g_cursorClip);
+    if (!ours && !EqualRect(&current, &screen))
+        return;
+
+    if (!EqualRect(&current, &picture))
+        ClipCursor(&picture);
+
+    g_cursorClip = picture;
+}
 
 // RGB 565, the format this renderer emits.
 constexpr U32 kWindowedRedMask = 0xF800;
 constexpr U32 kWindowedGreenMask = 0x07E0;
 constexpr U32 kWindowedBlueMask = 0x001F;
 
-namespace
-{
-    void CaptureSpriteRow()
-    {
-        auto& zoom = Zoom::GetState();
-        if (!zoom.trackingWorldWrites())
-            return;
-        const uintptr_t first = reinterpret_cast<uintptr_t>(g_rendererState.sprite.minX);
-        const uintptr_t last = reinterpret_cast<uintptr_t>(g_rendererState.sprite.maxX);
-        if (last > first)
-            zoom.captureWorldWrite(reinterpret_cast<void*>(first), last - first);
-    }
-}
-
-
 // 0x10001000
 void initValues()
 {
     g_moduleState->surface.offset = 0;
-    g_moduleState->surface.y = Screen::height_;
+    g_moduleState->surface.y = Ring::height_;
     g_moduleState->surface.width = Screen::width_;
     g_moduleState->surface.height = Screen::height_;
-    g_moduleState->surface.stride = Screen::widthInBytes_;
+    g_moduleState->surface.stride = Ring::widthInBytes_;
 
     g_moduleState->windowRect.x = 0;
     g_moduleState->windowRect.y = 0;
@@ -79,19 +304,32 @@ void initValues()
     g_moduleState->windowRect.height = Screen::height_ - 1;
 }
 
+// The game closes without a message when its display can't be set up.
+static bool dxFailed(const HRESULT result, const char* const call)
+{
+    if (SUCCEEDED(result))
+        return false;
+
+    Log::Write("display: %s failed, error 0x%08lX", call, static_cast<unsigned long>(result));
+    return true;
+}
+
 // 0x10001050
 bool initDxInstance(const HWND hwnd, const bool fullscreen)
 {
-    StopRenderThreads();
     restoreDxInstance();
 
-    if (FAILED(DirectDrawCreate(NULL, &g_moduleState->directX.instance, NULL)))
+    if (dxFailed(DirectDrawCreate(NULL, &g_moduleState->directX.instance, NULL), "DirectDrawCreate"))
     {
         return false;
     }
 
-    if (FAILED(g_moduleState->directX.instance->SetCooperativeLevel(hwnd,
-        fullscreen ? (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN) : DDSCL_NORMAL)))
+    // "[Game] Borderless=0" keeps the exclusive mode.
+    g_borderless = fullscreen && GameIni::Read("Game", "Borderless") != "0";
+    g_scaling = readScaling();
+
+    if (dxFailed(g_moduleState->directX.instance->SetCooperativeLevel(hwnd,
+        fullscreen && !g_borderless ? (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN) : DDSCL_NORMAL), "SetCooperativeLevel"))
     {
         return false;
     }
@@ -100,6 +338,7 @@ bool initDxInstance(const HWND hwnd, const bool fullscreen)
 
     g_moduleState->isFullScreen = fullscreen;
     g_moduleState->hwnd = hwnd;
+    CrashDump::SetMessageVisible(!isExclusiveFullScreen());
 
     // A window must leave room for its frame, so the target depends on this.
     Screen::SetWindowed(!fullscreen);
@@ -110,7 +349,21 @@ bool initDxInstance(const HWND hwnd, const bool fullscreen)
 // 0x100010b0
 void releaseDxSurface()
 {
+    releaseBorderlessCursorClip();
+
+    if (g_windowedSurface && g_moduleState->hwnd)
+        KillTimer(g_moduleState->hwnd, kPresentTimerId);
+
+    g_presentPending = false;
+    SetRectEmpty(&g_barsPicture);
+    ScaledPresenter::Release();
+
+    // Only borrowed from g_windowedSurface outside the exclusive mode.
+    if (g_moduleState->directX.surface == g_windowedSurface)
+        g_moduleState->directX.surface = NULL;
+
     dxRelease(g_windowedSurface);
+    dxRelease(g_primarySurface);
     dxRelease(g_moduleState->directX.surface);
 }
 
@@ -122,7 +375,7 @@ void restoreDxInstance()
     if (!g_moduleState->directX.instance)
         return;
 
-    if (g_moduleState->isFullScreen)
+    if (isExclusiveFullScreen())
         g_moduleState->directX.instance->RestoreDisplayMode();
 
     dxRelease(g_moduleState->directX.instance);
@@ -131,7 +384,6 @@ void restoreDxInstance()
 // 0x10001110
 void releaseDxInstance()
 {
-    StopRenderThreads();
     releaseDxSurface();
 
     dxRelease(g_moduleState->directX.instance);
@@ -304,42 +556,78 @@ void setPixelColorMasks(const U32 r, const U32 g, const U32 b)
     g_moduleState->actualRgbMask = ((g_moduleState->actualColorMask << 16) | g_moduleState->actualColorMask) & g_moduleState->initialRgbMask;
 }
 
+// The size asked for, else the nearest the system lists, the desktop's, then 1024x768. The
+// ini keeps its value, and the player gets a picture instead of a message.
+static bool setNearestDisplayMode(S32& width, S32& height)
+{
+    const S32 askedWidth = width;
+    const S32 askedHeight = height;
+
+    const auto set = [&](const S32 w, const S32 h)
+    {
+        if (dxFailed(g_moduleState->directX.instance->SetDisplayMode(w, h, Graphics::kBitsPerPixel16), "SetDisplayMode"))
+            return false;
+
+        if (w != askedWidth || h != askedHeight)
+        {
+            Log::Write("display: %dx%d is refused, %dx%d is used", askedWidth, askedHeight, w, h);
+            Screen::UpdateSize(w, h);
+        }
+
+        width = w;
+        height = h;
+        return true;
+    };
+
+    if (set(askedWidth, askedHeight))
+        return true;
+
+    S32 w = askedWidth;
+    S32 h = askedHeight;
+    if (ResolutionVerifier::GetInstance().FindNearest(w, h, Graphics::kBitsPerPixel16) && set(w, h))
+        return true;
+
+    Screen::GetNativeResolution(w, h);
+    return set(w, h) || set(1024, 768);
+}
+
 // 0x10001330
 bool initWindowDxSurface(S32 width, S32 height)
 {
     releaseDxSurface();
 
-    if (g_moduleState->isFullScreen)
+    if (isExclusiveFullScreen())
     {
-        if (FAILED(g_moduleState->directX.instance->SetDisplayMode(width, height, Graphics::kBitsPerPixel16)))
+        if (!setNearestDisplayMode(width, height))
         {
-            if (Screen::resolutionFromIni_)
-            {
-                // Explicit ini value: let the user pick a supported one, and persist
-                // it so the dialog won't reappear next launch.
-                if (ResolutionVerifier::GetInstance().ChooseResolution(width, height))
-                {
-                    Screen::UpdateSize(width, height);
-                    Screen::SaveResolutionToIni(width, height);
-                }
-            }
-            else
-            {
-                // Native default: snap to the closest mode, no prompt.
-                if (ResolutionVerifier::GetInstance().FindNearest(width, height, Graphics::kBitsPerPixel16))
-                    Screen::UpdateSize(width, height);
-            }
-
-            if (FAILED(g_moduleState->directX.instance->SetDisplayMode(width, height, Graphics::kBitsPerPixel16)))
-            {
-                char buf[100];
-                std::snprintf(buf, sizeof(buf), "Display mode %dx%dx%d is not supported by system. Terminating.", width, height, Graphics::kBitsPerPixel16);
-                ShowErrorNow(buf);
-                return false;
-            }
+            char buf[100];
+            std::snprintf(buf, sizeof(buf), "No 16 bit display mode works, %dx%d included. Terminating.", width, height);
+            ShowErrorNow(buf);
+            return false;
         }
 
         SetWindowPos(g_moduleState->hwnd, NULL, 0, 0, width, height, SWP_NOZORDER | SWP_NOMOVE);
+
+        Log::Write("display: exclusive fullscreen, %dx%d", width, height);
+    }
+    else if (g_borderless)
+    {
+        // The whole monitor in its current mode; the picture is scaled into it.
+        MONITORINFO monitor;
+        ZeroMemory(&monitor, sizeof(MONITORINFO));
+        monitor.cbSize = sizeof(MONITORINFO);
+        GetMonitorInfoA(MonitorFromWindow(g_moduleState->hwnd, MONITOR_DEFAULTTOPRIMARY), &monitor);
+
+        const RECT& area = monitor.rcMonitor;
+
+        SetWindowLongA(g_moduleState->hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(g_moduleState->hwnd, HWND_TOP, area.left, area.top,
+                     area.right - area.left, area.bottom - area.top, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+
+        Log::Write("display: borderless, %dx%d on a %ldx%ld screen", width, height,
+                   area.right - area.left, area.bottom - area.top);
+
+        subclassBorderlessWindow(g_moduleState->hwnd);
     }
     else
     {
@@ -362,6 +650,8 @@ bool initWindowDxSurface(S32 width, S32 height)
         SetWindowPos(g_moduleState->hwnd, NULL,
                      (sw - framedWidth) / 2, (sh - framedHeight) / 2,
                      framedWidth, framedHeight, SWP_SHOWWINDOW);
+
+        Log::Write("display: window, %dx%d", width, height);
     }
 
     DDSURFACEDESC desc;
@@ -371,17 +661,23 @@ bool initWindowDxSurface(S32 width, S32 height)
     desc.dwFlags = DDSD_CAPS;
     desc.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
 
-    if (FAILED(g_moduleState->directX.instance->CreateSurface(&desc, &g_moduleState->directX.surface, NULL)))
+    LPDIRECTDRAWSURFACE primary = NULL;
+    if (dxFailed(g_moduleState->directX.instance->CreateSurface(&desc, &primary, NULL), "CreateSurface of the screen"))
     {
         return false;
     }
 
-    if (FAILED(g_moduleState->directX.surface->GetSurfaceDesc(&desc)))
+    if (isExclusiveFullScreen())
+        g_moduleState->directX.surface = primary;
+    else
+        g_primarySurface = primary;
+
+    if (dxFailed(primary->GetSurfaceDesc(&desc), "GetSurfaceDesc"))
     {
         return false;
     }
 
-    if (g_moduleState->isFullScreen)
+    if (isExclusiveFullScreen())
     {
         // The mode was just set to 16 bit, so the primary already matches.
         setPixelColorMasks(desc.ddpfPixelFormat.dwRBitMask,
@@ -392,23 +688,23 @@ bool initWindowDxSurface(S32 width, S32 height)
     {
         LPDIRECTDRAWCLIPPER clipper = NULL;
 
-        if (FAILED(g_moduleState->directX.instance->CreateClipper(0, &clipper, NULL)))
+        if (dxFailed(g_moduleState->directX.instance->CreateClipper(0, &clipper, NULL), "CreateClipper"))
         {
-            dxRelease(g_moduleState->directX.surface);
+            dxRelease(g_primarySurface);
             return false;
         }
 
-        if (FAILED(clipper->SetHWnd(0, g_moduleState->hwnd)))
+        if (dxFailed(clipper->SetHWnd(0, g_moduleState->hwnd), "SetHWnd"))
         {
             dxRelease(clipper);
-            dxRelease(g_moduleState->directX.surface);
+            dxRelease(g_primarySurface);
             return false;
         }
 
-        if (FAILED(g_moduleState->directX.surface->SetClipper(clipper)))
+        if (dxFailed(g_primarySurface->SetClipper(clipper), "SetClipper"))
         {
             dxRelease(clipper);
-            dxRelease(g_moduleState->directX.surface);
+            dxRelease(g_primarySurface);
             return false;
         }
 
@@ -430,11 +726,19 @@ bool initWindowDxSurface(S32 width, S32 height)
         offscreen.ddpfPixelFormat.dwGBitMask    = kWindowedGreenMask;
         offscreen.ddpfPixelFormat.dwBBitMask    = kWindowedBlueMask;
 
-        if (FAILED(g_moduleState->directX.instance->CreateSurface(&offscreen, &g_windowedSurface, NULL)))
+        if (dxFailed(g_moduleState->directX.instance->CreateSurface(&offscreen, &g_windowedSurface, NULL), "CreateSurface of the picture"))
         {
-            dxRelease(g_moduleState->directX.surface);
+            dxRelease(g_primarySurface);
             return false;
         }
+
+        g_moduleState->directX.surface = g_windowedSurface;
+        g_windowedSurfaceWidth = width;
+        g_windowedSurfaceHeight = height;
+
+        g_presentInterval = getPresentInterval();
+        g_lastPresent = 0;
+        SetTimer(g_moduleState->hwnd, kPresentTimerId, USER_TIMER_MINIMUM, presentTimerProc);
 
         // Of the surface drawn into: the desktop's 32 bit masks truncate to
         // 16 bits with red left zero.
@@ -472,12 +776,11 @@ void drawMainSurfaceHorLine(const S32 x, const S32 y, const S32 length, const Pi
         if (new_x <= max_x)
         {
             Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.main
-                + g_moduleState->surface.offset + (y * Screen::width_ + new_x) * sizeof(Pixel));
+                + g_moduleState->surface.offset + (y * Ring::width_ + new_x) * sizeof(Pixel));
 
             if (g_moduleState->surface.y <= y)
-                pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+                pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
-            Zoom::GetState().captureWorldWrite(pixels, (max_x - new_x + 1) * sizeof(Pixel));
             std::fill_n(pixels, max_x - new_x + 1, pixel);
         }
     }
@@ -507,8 +810,8 @@ void drawMainSurfaceVertLine(const S32 x, const S32 y, const S32 height, const P
         return;
 
     Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.main
-        + g_moduleState->surface.offset + (Addr)(new_y * Screen::width_ + x) * sizeof(Pixel));
-    const Addr screenWidthInBytes = Screen::widthInBytes_;
+        + g_moduleState->surface.offset + (Addr)(new_y * Ring::width_ + x) * sizeof(Pixel));
+    const Addr screenWidthInBytes = Ring::widthInBytes_;
 
     if (y < g_moduleState->surface.y)
     {
@@ -518,7 +821,6 @@ void drawMainSurfaceVertLine(const S32 x, const S32 y, const S32 height, const P
         {
             for (S32 xx = 0; xx < max_y; ++xx)
             {
-                Zoom::GetState().captureWorldWrite(pixels, sizeof(Pixel));
                 pixels[0] = pixel;
 
                 pixels = (Pixel*)((Addr)pixels + screenWidthInBytes);
@@ -528,17 +830,15 @@ void drawMainSurfaceVertLine(const S32 x, const S32 y, const S32 height, const P
         {
             for (S32 xx = 0; xx < max_y - delta; ++xx)
             {
-                Zoom::GetState().captureWorldWrite(pixels, sizeof(Pixel));
                 pixels[0] = pixel;
 
                 pixels = (Pixel*)((Addr)pixels + screenWidthInBytes);
             }
 
-            pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+            pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
             for (S32 xx = 0; xx < delta; ++xx)
             {
-                Zoom::GetState().captureWorldWrite(pixels, sizeof(Pixel));
                 pixels[0] = pixel;
 
                 pixels = (Pixel*)((Addr)pixels + screenWidthInBytes);
@@ -547,11 +847,10 @@ void drawMainSurfaceVertLine(const S32 x, const S32 y, const S32 height, const P
     }
     else
     {
-        pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+        pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
         for (S32 xx = 0; xx < max_y; ++xx)
         {
-            Zoom::GetState().captureWorldWrite(pixels, sizeof(Pixel));
             pixels[0] = pixel;
 
             pixels = (Pixel*)((Addr)pixels + screenWidthInBytes);
@@ -595,8 +894,8 @@ void drawMainSurfaceFilledColorRect(S32 x, S32 y, S32 width, S32 height, const P
     if (width < 1 || height < 1)
         return;
 
-    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Addr)(y * Screen::width_ + x) * sizeof(Pixel));
-    const Addr widthInBytes = Screen::widthInBytes_;
+    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Addr)(y * Ring::width_ + x) * sizeof(Pixel));
+    const Addr widthInBytes = Ring::widthInBytes_;
 
     if (y < g_moduleState->surface.y)
     {
@@ -606,7 +905,6 @@ void drawMainSurfaceFilledColorRect(S32 x, S32 y, S32 width, S32 height, const P
         {
             for (S32 yy = 0; yy < height; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(pixels, (width) * sizeof(Pixel));
                 std::fill_n(pixels, width, pixel);
 
                 pixels = (Pixel*)((Addr)pixels + widthInBytes);
@@ -616,17 +914,15 @@ void drawMainSurfaceFilledColorRect(S32 x, S32 y, S32 width, S32 height, const P
         {
             for (S32 yy = 0; yy < height - delta; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(pixels, (width) * sizeof(Pixel));
                 std::fill_n(pixels, width, pixel);
 
                 pixels = (Pixel*)((Addr)pixels + widthInBytes);
             }
 
-            pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+            pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
             for (S32 yy = 0; yy < delta; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(pixels, (width) * sizeof(Pixel));
                 std::fill_n(pixels, width, pixel);
 
                 pixels = (Pixel*)((Addr)pixels + widthInBytes);
@@ -635,11 +931,10 @@ void drawMainSurfaceFilledColorRect(S32 x, S32 y, S32 width, S32 height, const P
     }
     else
     {
-        pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+        pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
         for (S32 yy = 0; yy < height; ++yy)
         {
-            Zoom::GetState().captureWorldWrite(pixels, (width) * sizeof(Pixel));
             std::fill_n(pixels, width, pixel);
 
             pixels = (Pixel*)((Addr)pixels + widthInBytes);
@@ -677,8 +972,8 @@ void drawMainSurfaceShadeColorRect(S32 x, S32 y, S32 width, S32 height, const Pi
     if (width < 1 || height < 1)
         return;
 
-    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Addr)(y * Screen::width_ + x) * sizeof(Pixel));
-    const Addr widthInBytes = Screen::widthInBytes_;
+    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Addr)(y * Ring::width_ + x) * sizeof(Pixel));
+    const Addr widthInBytes = Ring::widthInBytes_;
 
     const Pixel color = SHADEPIXEL(pixel, g_moduleState->shadeColorMask);
 
@@ -690,7 +985,6 @@ void drawMainSurfaceShadeColorRect(S32 x, S32 y, S32 width, S32 height, const Pi
         {
             for (S32 yy = 0; yy < height; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(pixels, width * sizeof(Pixel));
                 for (S32 xx = 0; xx < width; ++xx)
                 {
                     pixels[xx] = SHADEPIXEL(pixels[xx], g_moduleState->shadeColorMask) + color;
@@ -703,7 +997,6 @@ void drawMainSurfaceShadeColorRect(S32 x, S32 y, S32 width, S32 height, const Pi
         {
             for (S32 yy = 0; yy < height - delta; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(pixels, width * sizeof(Pixel));
                 for (S32 xx = 0; xx < width; ++xx)
                 {
                     pixels[xx] = SHADEPIXEL(pixels[xx], g_moduleState->shadeColorMask) + color;
@@ -712,11 +1005,10 @@ void drawMainSurfaceShadeColorRect(S32 x, S32 y, S32 width, S32 height, const Pi
                 pixels = (Pixel*)((Addr)pixels + widthInBytes);
             }
 
-            pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+            pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
             for (S32 yy = 0; yy < delta; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(pixels, width * sizeof(Pixel));
                 for (S32 xx = 0; xx < width; ++xx)
                 {
                     pixels[xx] = SHADEPIXEL(pixels[xx], g_moduleState->shadeColorMask) + color;
@@ -728,11 +1020,10 @@ void drawMainSurfaceShadeColorRect(S32 x, S32 y, S32 width, S32 height, const Pi
     }
     else
     {
-        pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+        pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
         for (S32 yy = 0; yy < height; ++yy)
         {
-            Zoom::GetState().captureWorldWrite(pixels, width * sizeof(Pixel));
             for (S32 xx = 0; xx < width; ++xx)
             {
                 pixels[xx] = SHADEPIXEL(pixels[xx], g_moduleState->shadeColorMask) + color;
@@ -751,12 +1042,11 @@ void drawMainSurfaceColorPoint(const S32 x, const S32 y, const Pixel pixel)
         && x <= g_moduleState->windowRect.width
         && y <= g_moduleState->windowRect.height)
     {
-        S32 offset = g_moduleState->surface.offset / sizeof(Pixel) + y * Screen::width_ + x;
+        S32 offset = g_moduleState->surface.offset / sizeof(Pixel) + y * Ring::width_ + x;
 
         if (g_moduleState->surface.y <= y)
-            offset -= Screen::sizeInPixels_;
+            offset -= Ring::sizeInPixels_;
 
-        Zoom::GetState().captureWorldWrite(g_rendererState.surfaces.main + offset, sizeof(Pixel));
         g_rendererState.surfaces.main[offset] = pixel;
     }
 }
@@ -769,12 +1059,11 @@ void drawBackSurfaceColorPoint(const S32 x, const S32 y, const Pixel pixel)
         && x <= g_moduleState->windowRect.width
         && y <= g_moduleState->windowRect.height)
     {
-        S32 offset = g_moduleState->surface.offset / sizeof(Pixel) + y * Screen::width_ + x;
+        S32 offset = g_moduleState->surface.offset / sizeof(Pixel) + y * Ring::width_ + x;
 
         if (g_moduleState->surface.y <= y)
-            offset -= Screen::sizeInPixels_;
+            offset -= Ring::sizeInPixels_;
 
-        Zoom::GetState().captureWorldWrite(g_rendererState.surfaces.back + offset, sizeof(Pixel));
         g_rendererState.surfaces.back[offset] = pixel;
     }
 }
@@ -783,9 +1072,9 @@ void drawBackSurfaceColorPoint(const S32 x, const S32 y, const Pixel pixel)
 // 0x100018a0
 void readMainSurfaceRect(const S32 sx, const S32 sy, const S32 width, const S32 height, const S32 dx, const S32 dy, const S32 stride, Pixel* surface)
 {
-    Pixel* src = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (sy * Screen::width_ + sx) * sizeof(Pixel));
+    Pixel* src = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (sy * Ring::width_ + sx) * sizeof(Pixel));
     Pixel* dst = (Pixel*)((Addr)surface + (stride * dy + dx) * sizeof(Pixel));
-    const Addr widthInBytes = Screen::widthInBytes_;
+    const Addr widthInBytes = Ring::widthInBytes_;
 
     if (sy < g_moduleState->surface.y)
     {
@@ -795,7 +1084,6 @@ void readMainSurfaceRect(const S32 sx, const S32 sy, const S32 width, const S32 
         {
             for (S32 yy = 0; yy < height; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(dst, width * sizeof(Pixel));
                 std::memcpy(dst, src, width * sizeof(Pixel));
                 src = (Pixel*)((Addr)src + widthInBytes);
                 dst = (Pixel*)((Addr)dst + (Addr)(stride * sizeof(Pixel)));
@@ -805,17 +1093,15 @@ void readMainSurfaceRect(const S32 sx, const S32 sy, const S32 width, const S32 
         {
             for (S32 yy = 0; yy < height - delta; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(dst, width * sizeof(Pixel));
                 std::memcpy(dst, src, width * sizeof(Pixel));
                 src = (Pixel*)((Addr)src + widthInBytes);
                 dst = (Pixel*)((Addr)dst + (Addr)(stride * sizeof(Pixel)));
             }
 
-            src = (Pixel*)((Addr)src - Screen::sizeInBytes_);
+            src = (Pixel*)((Addr)src - Ring::sizeInBytes_);
 
             for (S32 yy = 0; yy < delta; ++yy)
             {
-                Zoom::GetState().captureWorldWrite(dst, width * sizeof(Pixel));
                 std::memcpy(dst, src, width * sizeof(Pixel));
                 src = (Pixel*)((Addr)src + widthInBytes);
                 dst = (Pixel*)((Addr)dst + (Addr)(stride * sizeof(Pixel)));
@@ -824,11 +1110,10 @@ void readMainSurfaceRect(const S32 sx, const S32 sy, const S32 width, const S32 
     }
     else
     {
-        src = (Pixel*)((Addr)src - Screen::sizeInBytes_);
+        src = (Pixel*)((Addr)src - Ring::sizeInBytes_);
 
         for (S32 yy = 0; yy < height; ++yy)
         {
-            Zoom::GetState().captureWorldWrite(dst, width * sizeof(Pixel));
             std::memcpy(dst, src, width * sizeof(Pixel));
             src = (Pixel*)((Addr)src + widthInBytes);
             dst = (Pixel*)((Addr)dst + (Addr)(stride * sizeof(Pixel)));
@@ -839,8 +1124,9 @@ void readMainSurfaceRect(const S32 sx, const S32 sy, const S32 width, const S32 
 // 0x10001be0
 void convertNotMagentaColors(const Pixel* input, Pixel* output, const S32 count)
 {
-    if (count > 0)
-        Zoom::GetState().captureWorldWrite(output, static_cast<size_t>(count) * sizeof(Pixel));
+    if (input == output)
+        PlayerColours::restore(output, count);
+
     for (S32 x = 0; x < count; ++x)
     {
         const Pixel pixel = input[x];
@@ -862,8 +1148,6 @@ void convertNotMagentaColors(const Pixel* input, Pixel* output, const S32 count)
 // 0x10001c80
 void convertAllColors(const Pixel* input, Pixel* output, const S32 count)
 {
-    if (count > 0)
-        Zoom::GetState().captureWorldWrite(output, static_cast<size_t>(count) * sizeof(Pixel));
     for (S32 x = 0; x < count; ++x)
     {
         const Pixel pixel = input[x];
@@ -880,9 +1164,9 @@ void convertAllColors(const Pixel* input, Pixel* output, const S32 count)
 // 0x10001d00
 void copyMainBackSurfaces(const S32 dx, const S32 dy)
 {
-    const S32 screenWidth = Screen::width_;
-    const S32 screenHeight = Screen::height_;
-    const S32 screenSizeInPixels = Screen::sizeInPixels_;
+    const S32 screenWidth = Ring::width_;
+    const S32 screenHeight = Ring::height_;
+    const S32 screenSizeInPixels = Ring::sizeInPixels_;
     Pixel* src;
     Pixel* dst;
 
@@ -910,12 +1194,10 @@ void copyMainBackSurfaces(const S32 dx, const S32 dy)
 
             src = g_moduleState->surface.back + screenSizeInPixels;
             dst = g_moduleState->surface.back;
-            Zoom::GetState().captureWorldWrite(dst, screenWidth * sizeof(Pixel));
             std::memcpy(dst, src, screenWidth * sizeof(Pixel));
 
             src = g_moduleState->surface.main + screenSizeInPixels;
             dst = g_moduleState->surface.main;
-            Zoom::GetState().captureWorldWrite(dst, screenWidth * sizeof(Pixel));
             std::memcpy(dst, src, screenWidth * sizeof(Pixel));
 
             src = g_moduleState->surface.stencil + screenSizeInPixels;
@@ -925,18 +1207,15 @@ void copyMainBackSurfaces(const S32 dx, const S32 dy)
         {
             src = g_moduleState->surface.back;
             dst = g_moduleState->surface.back + screenSizeInPixels;
-            Zoom::GetState().captureWorldWrite(dst, screenWidth * sizeof(Pixel));
             std::memcpy(dst, src, screenWidth * sizeof(Pixel));
 
             src = g_moduleState->surface.main;
             dst = g_moduleState->surface.main + screenSizeInPixels;
-            Zoom::GetState().captureWorldWrite(dst, screenWidth * sizeof(Pixel));
             std::memcpy(dst, src, screenWidth * sizeof(Pixel));
 
             src = g_moduleState->surface.stencil;
             dst = g_moduleState->surface.stencil + screenSizeInPixels;
         }
-        Zoom::GetState().captureWorldWrite(dst, screenWidth * sizeof(Pixel));
         std::memcpy(dst, src, screenWidth * sizeof(Pixel));
     } while (false);
 
@@ -994,16 +1273,15 @@ void callCleanMainSurfaceRhomb(const S32 x, const S32 y, const S32 angle_0, cons
 // 0x10001f80
 void copyBackToMainSurfaceRect(const S32 x, const S32 y, const U32 width, const U32 height)
 {
-    const Addr offset = (Addr)(x + y * Screen::width_);
+    const Addr offset = (Addr)(x + y * Ring::width_);
     Pixel* src = (Pixel*)((Addr)g_rendererState.surfaces.back + g_moduleState->surface.offset + offset * sizeof(Pixel));
     Pixel* dst = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + offset * sizeof(Pixel));
-    const Addr widthInBytes = Screen::widthInBytes_;
+    const Addr widthInBytes = Ring::widthInBytes_;
 
     auto copyBlock = [&](Pixel*& s, Pixel*& d, int lines)
         {
             while (lines--)
             {
-                Zoom::GetState().captureWorldWrite(d, width * sizeof(Pixel));
                 std::memcpy(d, s, width * sizeof(Pixel));
                 s = (Pixel*)((Addr)s + widthInBytes);
                 d = (Pixel*)((Addr)d + widthInBytes);
@@ -1020,15 +1298,15 @@ void copyBackToMainSurfaceRect(const S32 x, const S32 y, const U32 width, const 
         else
         {
             copyBlock(src, dst, height - delta);
-            src = (Pixel*)((Addr)src - Screen::sizeInBytes_);
-            dst = (Pixel*)((Addr)dst - Screen::sizeInBytes_);
+            src = (Pixel*)((Addr)src - Ring::sizeInBytes_);
+            dst = (Pixel*)((Addr)dst - Ring::sizeInBytes_);
             copyBlock(src, dst, delta);
         }
     }
     else
     {
-        src = (Pixel*)((Addr)src - Screen::sizeInBytes_);
-        dst = (Pixel*)((Addr)dst - Screen::sizeInBytes_);
+        src = (Pixel*)((Addr)src - Ring::sizeInBytes_);
+        dst = (Pixel*)((Addr)dst - Ring::sizeInBytes_);
         copyBlock(src, dst, height);
     }
 }
@@ -1217,11 +1495,10 @@ void drawMainSurfaceColorEllipse(const S32 x, const S32 y, S32 size, const Pixel
 // 0x100023e0
 void drawMainSurfaceColorOutline(S32 x, S32 y, S32 width, S32 height, const Pixel pixel)
 {
-    Zoom::GetState().captureWholeWorld();
-    const S32 offset = (g_moduleState->surface.offset / sizeof(Pixel)) % Screen::width_;
+    const S32 offset = (g_moduleState->surface.offset / sizeof(Pixel)) % Ring::width_;
 
     Pixel* src = (Pixel*)((Addr)g_rendererState.surfaces.main
-        + (Addr)((offset + Screen::sizeInPixels_) * sizeof(Pixel)));
+        + (Addr)((offset + Ring::sizeInPixels_) * sizeof(Pixel)));
 
     g_rendererState.outline.width = g_moduleState->windowRect.width - g_moduleState->windowRect.x;
     g_rendererState.outline.height = g_moduleState->windowRect.height + 1 - g_moduleState->windowRect.y;
@@ -1340,7 +1617,7 @@ void drawMainSurfaceColorOutline(S32 x, S32 y, S32 width, S32 height, const Pixe
 
         if (src <= dst)
         {
-            pixels = (Pixel*)((Addr)dst - Screen::sizeInBytes_);
+            pixels = (Pixel*)((Addr)dst - Ring::sizeInBytes_);
         }
 
         for (S32 xx = 0; xx < width; ++xx)
@@ -1365,7 +1642,7 @@ void drawMainSurfaceColorOutline(S32 x, S32 y, S32 width, S32 height, const Pixe
         {
             if (src <= pixels)
             {
-                pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+                pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
             }
 
             pixels[0] = pixel;
@@ -1380,7 +1657,7 @@ void drawMainSurfaceColorOutline(S32 x, S32 y, S32 width, S32 height, const Pixe
         {
             if (src <= dst)
             {
-                dst = (Pixel*)((Addr)dst - Screen::sizeInBytes_);
+                dst = (Pixel*)((Addr)dst - Ring::sizeInBytes_);
             }
 
             dst[0] = pixel;
@@ -1397,7 +1674,7 @@ void drawMainSurfaceColorOutline(S32 x, S32 y, S32 width, S32 height, const Pixe
     {
         if (src <= dst)
         {
-            dst = (Pixel*)((Addr)dst - Screen::sizeInBytes_);
+            dst = (Pixel*)((Addr)dst - Ring::sizeInBytes_);
         }
 
         for (S32 xx = 0; xx < width; ++xx)
@@ -1411,11 +1688,11 @@ void drawMainSurfaceColorOutline(S32 x, S32 y, S32 width, S32 height, const Pixe
 // 0x100026e0
 void resetStencilSurface()
 {
-    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.stencil + g_moduleState->surface.offset + (g_moduleState->windowRect.y * Screen::width_ + g_moduleState->windowRect.x) * sizeof(Pixel));
+    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.stencil + g_moduleState->surface.offset + (g_moduleState->windowRect.y * Ring::width_ + g_moduleState->windowRect.x) * sizeof(Pixel));
 
     const S32 height = g_moduleState->windowRect.height - g_moduleState->windowRect.y + 1;
     const S32 width = g_moduleState->windowRect.width - g_moduleState->windowRect.x + 1;
-    const S32 stride = (Screen::width_ - width) * sizeof(Pixel);
+    const S32 stride = (Ring::width_ - width) * sizeof(Pixel);
 
     Pixel pixel = (Pixel)(g_moduleState->windowRect.y << kStencilPixelColorShift);
 
@@ -1443,14 +1720,14 @@ void resetStencilSurface()
         {
             processRows(height - delta);
 
-            pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+            pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
             processRows(delta);
         }
     }
     else
     {
-        pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+        pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
         processRows(height);
     }
@@ -1459,9 +1736,9 @@ void resetStencilSurface()
 // 0x10002780
 void maskStencilSurfaceRect(S32 x, S32 y, S32 width, S32 height)
 {
-    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.stencil + g_moduleState->surface.offset + (y * Screen::width_ + x) * sizeof(Pixel));
+    Pixel* pixels = (Pixel*)((Addr)g_rendererState.surfaces.stencil + g_moduleState->surface.offset + (y * Ring::width_ + x) * sizeof(Pixel));
 
-    const S32 stride = (Screen::width_ - width) * sizeof(Pixel);
+    const S32 stride = (Ring::width_ - width) * sizeof(Pixel);
 
     const Pixel pixel = (Pixel)kStencilPixelBigMask;
 
@@ -1488,14 +1765,14 @@ void maskStencilSurfaceRect(S32 x, S32 y, S32 width, S32 height)
         {
             processRows(height - delta);
 
-            pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+            pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
             processRows(delta);
         }
     }
     else
     {
-        pixels = (Pixel*)((Addr)pixels - Screen::sizeInBytes_);
+        pixels = (Pixel*)((Addr)pixels - Ring::sizeInBytes_);
 
         processRows(height);
     }
@@ -1504,8 +1781,8 @@ void maskStencilSurfaceRect(S32 x, S32 y, S32 width, S32 height)
 // 0x10002810
 void moveStencilSurface(const S32 x, const S32 y, const S32 width, const S32 height, const S32 offset)
 {
-    DoublePixel* pixels = (DoublePixel*)((Addr)g_rendererState.surfaces.stencil + g_moduleState->surface.offset + (Screen::width_ * y + x) * sizeof(Pixel));
-    const S32 stride = sizeof(Pixel) * (Screen::width_ - width);
+    DoublePixel* pixels = (DoublePixel*)((Addr)g_rendererState.surfaces.stencil + g_moduleState->surface.offset + (Ring::width_ * y + x) * sizeof(Pixel));
+    const S32 stride = sizeof(Pixel) * (Ring::width_ - width);
 
     const bool addOp = offset >= 0;
     const Pixel pixel = (Pixel)((addOp ? offset : -offset) << kStencilPixelColorShift);
@@ -1516,8 +1793,9 @@ void moveStencilSurface(const S32 x, const S32 y, const S32 width, const S32 hei
     if (addOp == false)
         pix = (DoublePixel)(-(S32)pix);
 
-    // SSE2 is not needed here. For full HD scalar time is 0.18ms, SSE2 time is 0.20ms
-    auto processRows = [&](S32 rows)
+    // Parameters, not captures: MSVC reloads captures after every store and
+    // doesn't vectorize (3 ms vs 0.4 ms at 2560x1440).
+    auto processRows = [](DoublePixel* pixels, const S32 rows, const S32 width, const S32 stride, const DoublePixel pix)
         {
             for (S32 i = 0; i < rows; ++i)
             {
@@ -1529,6 +1807,8 @@ void moveStencilSurface(const S32 x, const S32 y, const S32 width, const S32 hei
 
                 pixels = (DoublePixel*)((Addr)pixels + stride);
             }
+
+            return pixels;
         };
 
     if (y < g_moduleState->surface.y)
@@ -1537,23 +1817,23 @@ void moveStencilSurface(const S32 x, const S32 y, const S32 width, const S32 hei
         if (delta <= 0)
         {
             // Entire region is before the surface.y
-            processRows(height);
+            processRows(pixels, height, width, stride, pix);
         }
         else
         {
             // First process rows before the surface.y
-            processRows(height - delta);
+            pixels = processRows(pixels, height - delta, width, stride, pix);
 
             // Update remaining height and pixels pointer
-            pixels = (DoublePixel*)((Addr)pixels - Screen::sizeInBytes_);
-            processRows(delta);
+            pixels = (DoublePixel*)((Addr)pixels - Ring::sizeInBytes_);
+            processRows(pixels, delta, width, stride, pix);
         }
     }
     else
     {
         // Entire region is after the surface.y, so moving to the array beginning
-        pixels = (DoublePixel*)((Addr)pixels - Screen::sizeInBytes_);
-        processRows(height);
+        pixels = (DoublePixel*)((Addr)pixels - Ring::sizeInBytes_);
+        processRows(pixels, height, width, stride, pix);
     }
 }
 
@@ -1565,7 +1845,7 @@ bool lockDxSurface()
     ZeroMemory(&desc, sizeof(DDSURFACEDESC));
     desc.dwSize = sizeof(DDSURFACEDESC);
 
-    LPDIRECTDRAWSURFACE target = g_moduleState->isFullScreen
+    LPDIRECTDRAWSURFACE target = isExclusiveFullScreen()
                                ? g_moduleState->directX.surface
                                : g_windowedSurface;
 
@@ -1592,150 +1872,64 @@ bool lockDxSurface()
     return false;
 }
 
-// 0x10002970
-void (*g_surfaceRegionRepair)(int, int, int, int) = nullptr;
-void (*g_surfacePresentRepair)() = nullptr;
-bool g_surfaceRepairSuppressed = false;
-bool g_frameStats = false;
-
-namespace
+// `picture` in screen coordinates. False when the caller has to blit: Direct3D is unavailable,
+// or not needed for a 1:1 picture. A window that showed the scaled menu keeps it for a 1:1
+// match, as the blits could stay hidden behind the menu's last frame.
+static bool presentThroughDirect3D(const RECT& picture)
 {
-    struct FrameStat
+    const bool scaled = picture.right - picture.left != g_windowedSurfaceWidth
+                     || picture.bottom - picture.top != g_windowedSurfaceHeight;
+
+    if ((g_scaling == Scaling::Stretch || !scaled) && !ScaledPresenter::HasPresentedInto(g_moduleState->hwnd))
+        return false;
+
+    DDSURFACEDESC desc;
+    ZeroMemory(&desc, sizeof(DDSURFACEDESC));
+    desc.dwSize = sizeof(DDSURFACEDESC);
+
+    if (FAILED(g_windowedSurface->Lock(NULL, &desc, DDLOCK_WAIT | DDLOCK_READONLY, NULL)))
+        return false;
+
+    POINT origin;
+    ZeroMemory(&origin, sizeof(POINT));
+    ClientToScreen(g_moduleState->hwnd, &origin);
+
+    RECT inClient = picture;
+    OffsetRect(&inClient, -origin.x, -origin.y);
+
+    const bool presented = ScaledPresenter::Present(g_moduleState->hwnd, desc.lpSurface, desc.lPitch,
+                                                    g_windowedSurfaceWidth, g_windowedSurfaceHeight, inClient,
+                                                    g_scaling == Scaling::Sharp ? ScaledPresenter::Filter::Sharp
+                                                                                : ScaledPresenter::Filter::Smooth);
+
+    g_windowedSurface->Unlock(NULL);
+    return presented;
+}
+
+static void presentWindowedSurface()
+{
+    // The clipper keeps this inside the window; the blit converts format.
+    RECT destination;
+    ZeroMemory(&destination, sizeof(RECT));
+
+    if (g_borderless)
     {
-        LONGLONG total;
-        LONGLONG max;
-        int count;
-    };
+        destination = getBorderlessRect();
+        updateBorderlessCursorClip(destination);
 
-    constexpr const char* kFrameStatNames[] = { "world", "zoom", "present", "unlock", "frame", "game" };
-    FrameStat g_frameStatValues[std::size(kFrameStatNames)]{};
-    LONGLONG g_frameStatsSpent = 0;
-    LONGLONG g_frameStatsLast = 0;
-    LONGLONG g_frameStatsReport = 0;
-    LONGLONG g_lastUnlock = 0;
-    std::array<int, 15> g_framePeriods{};
-    size_t g_framePeriodNext = 0;
-
-    LONGLONG queryCounter()
-    {
-        LARGE_INTEGER counter;
-        QueryPerformanceCounter(&counter);
-        return counter.QuadPart;
-    }
-
-    void recordFramePeriod()
-    {
-        static const LONGLONG frequency = []
-            {
-                LARGE_INTEGER value;
-                QueryPerformanceFrequency(&value);
-                return value.QuadPart;
-            }();
-
-        const LONGLONG now = queryCounter();
-        if (g_lastUnlock)
+        if (presentThroughDirect3D(destination))
         {
-            g_framePeriods[g_framePeriodNext] = static_cast<int>(
-                std::min<LONGLONG>((now - g_lastUnlock) * 1'000'000 / frequency, 1'000'000));
-            g_framePeriodNext = (g_framePeriodNext + 1) % g_framePeriods.size();
-        }
-        g_lastUnlock = now;
-    }
-
-    void recordFrameStat(FrameStatsPhase phase, LONGLONG ticks)
-    {
-        FrameStat& stat = g_frameStatValues[phase];
-        stat.total += ticks;
-        stat.max = std::max(stat.max, ticks);
-        ++stat.count;
-    }
-
-    void frameStatsEndFrame(LONGLONG unlockStart)
-    {
-        if (!g_frameStats)
+            // It drew the bars as well: fill them again if the blit takes over.
+            SetRectEmpty(&g_barsPicture);
+            g_lastPresent = queryCounter();
+            g_presentPending = false;
             return;
-
-        frameStatsAdd(FRAME_STATS_UNLOCK, unlockStart);
-        const LONGLONG now = queryCounter();
-        if (g_frameStatsLast)
-        {
-            recordFrameStat(FRAME_STATS_FRAME, now - g_frameStatsLast);
-            recordFrameStat(FRAME_STATS_GAME, std::max<LONGLONG>(0, now - g_frameStatsLast - g_frameStatsSpent));
         }
-        else
-            g_frameStatsReport = now;
-        g_frameStatsLast = now;
-        g_frameStatsSpent = 0;
 
-        LARGE_INTEGER frequency;
-        QueryPerformanceFrequency(&frequency);
-        if (now - g_frameStatsReport < 5 * frequency.QuadPart)
-            return;
-
-        g_frameStatsReport = now;
-        const double ms = 1000.0 / frequency.QuadPart;
-        char line[512];
-        int length = snprintf(line, sizeof(line), "MultiCAD frame stats, ms (count mean max):");
-        for (size_t i = 0; i < std::size(kFrameStatNames); ++i)
-        {
-            FrameStat& stat = g_frameStatValues[i];
-            length += snprintf(line + length, sizeof(line) - length, " %s %d %.2f %.2f", kFrameStatNames[i],
-                stat.count, stat.count ? stat.total * ms / stat.count : 0.0, stat.max * ms);
-            stat = {};
-        }
-        snprintf(line + length, sizeof(line) - length, "\n");
-        OutputDebugStringA(line);
-    }
-}
-
-LONGLONG frameStatsStart()
-{
-    return g_frameStats ? queryCounter() : 0;
-}
-
-void frameStatsAdd(FrameStatsPhase phase, LONGLONG start)
-{
-    if (!g_frameStats)
-        return;
-
-    const LONGLONG ticks = queryCounter() - start;
-    recordFrameStat(phase, ticks);
-    g_frameStatsSpent += ticks;
-}
-
-int framePeriodUs()
-{
-    auto periods = g_framePeriods;
-    const auto median = periods.begin() + periods.size() / 2;
-    std::nth_element(periods.begin(), median, periods.end());
-    return *median ? *median : Zoom::kReferenceFrameUs;
-}
-
-void unlockDxSurface()
-{
-    recordFramePeriod();
-    const LONGLONG stats = frameStatsStart();
-
-    if (g_surfacePresentRepair && !g_surfaceRepairSuppressed)
-        g_surfacePresentRepair();
-
-    Zoom::GetState().finishPresentation(
-        g_moduleState->surface.renderer,
-        g_moduleState->pitch,
-        Screen::width_,
-        Screen::height_);
-
-    if (g_moduleState->isFullScreen)
-    {
-        g_moduleState->directX.surface->Unlock(NULL);
+        fillBorderlessBars(destination);
     }
     else
     {
-        g_windowedSurface->Unlock(NULL);
-
-        // The clipper keeps this inside the window; the blit converts format.
-        RECT destination;
-        ZeroMemory(&destination, sizeof(RECT));
         GetClientRect(g_moduleState->hwnd, &destination);
 
         POINT origin;
@@ -1743,17 +1937,60 @@ void unlockDxSurface()
         ClientToScreen(g_moduleState->hwnd, &origin);
 
         OffsetRect(&destination, origin.x, origin.y);
+    }
 
-        if (g_moduleState->directX.surface->Blt(&destination, g_windowedSurface, NULL, DDBLT_WAIT, NULL)
-            == DDERR_SURFACELOST)
-        {
-            g_moduleState->directX.surface->Restore();
-            g_windowedSurface->Restore();
-        }
+    if (g_primarySurface->Blt(&destination, g_windowedSurface, NULL, DDBLT_WAIT, NULL)
+        == DDERR_SURFACELOST)
+    {
+        g_primarySurface->Restore();
+        g_windowedSurface->Restore();
+        SetRectEmpty(&g_barsPicture);
+    }
+
+    g_lastPresent = queryCounter();
+    g_presentPending = false;
+}
+
+// Runs on the game thread, from its message loop: shows a frame the game left
+// skipped when it stopped unlocking, and frees the cursor once it is not in front.
+static void CALLBACK presentTimerProc(HWND, UINT, UINT_PTR, DWORD)
+{
+    if (g_presentPending && g_windowedSurface && g_moduleState->surface.renderer == NULL)
+        presentWindowedSurface();
+    else if (g_borderless && g_windowedSurface)
+        updateBorderlessCursorClip(getBorderlessRect());
+}
+
+// 0x10002970
+void unlockDxSurface()
+{
+    if (isExclusiveFullScreen())
+    {
+        g_moduleState->directX.surface->Unlock(NULL);
+    }
+    else
+    {
+        g_windowedSurface->Unlock(NULL);
+
+        if (queryCounter() - g_lastPresent >= g_presentInterval)
+            presentWindowedSurface();
+        else
+            g_presentPending = true;
     }
 
     g_moduleState->surface.renderer = NULL;
-    frameStatsEndFrame(stats);
+}
+
+// A frame the game wrote and unlocked without unlockDxSurface: the menus' videos.
+void presentExternalFrame()
+{
+    if (!g_windowedSurface || isExclusiveFullScreen())
+        return;
+
+    if (g_moduleState->surface.renderer == NULL)
+        presentWindowedSurface();
+    else
+        g_presentPending = true;
 }
 
 
@@ -1775,7 +2012,6 @@ bool copyToRendererSurfaceRect(S32 sx, S32 sy, S32 width, S32 height, S32 dx, S3
 
     for (S32 yy = 0; yy < height; ++yy)
     {
-        Zoom::GetState().captureWorldWrite(dst, width * sizeof(Pixel));
         std::memcpy(dst, src, width * sizeof(Pixel));
         src = (Pixel*)((Addr)src + stride * sizeof(Pixel));
         dst = (Pixel*)((Addr)dst + g_moduleState->pitch);
@@ -1795,7 +2031,6 @@ void copyPixelRectFromTo(S32 sx, S32 sy, S32 sstr, const Pixel* const input, S32
 
     for (S32 yy = 0; yy < height; ++yy)
     {
-        Zoom::GetState().captureWorldWrite(dst, width * sizeof(Pixel));
         std::memcpy(dst, src, width * sizeof(Pixel));
         src = (Pixel*)((Addr)src + sstr * sizeof(Pixel));
         dst = (Pixel*)((Addr)dst + dstr * sizeof(Pixel));
@@ -1805,6 +2040,12 @@ void copyPixelRectFromTo(S32 sx, S32 sy, S32 sstr, const Pixel* const input, S32
 // 0x10002a90
 bool copyMainSurfaceToRenderer(S32 x, S32 y, S32 width, S32 height)
 {
+    // Zoomed out, the map is larger than the screen.
+    width = std::min(width, RendererTarget::width_ - x);
+    height = std::min(height, RendererTarget::height_ - y);
+    if (width <= 0 || height <= 0)
+        return false;
+
     bool locked = false;
 
     if (g_moduleState->surface.renderer == NULL)
@@ -1816,6 +2057,10 @@ bool copyMainSurfaceToRenderer(S32 x, S32 y, S32 width, S32 height)
 
         locked = true;
     }
+    Pixel* src = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (y * Ring::width_ + x) * sizeof(Pixel));
+    void* dst = (void*)((Addr)g_moduleState->surface.renderer + g_moduleState->pitch * y + x * sizeof(Pixel));
+    const Addr widthInBytes = Ring::widthInBytes_;
+
     S32 copyWidth = width * sizeof(Pixel);
     S32 copyHeight = height;
 
@@ -1827,26 +2072,38 @@ bool copyMainSurfaceToRenderer(S32 x, S32 y, S32 width, S32 height)
         copyHeight = g_moduleState->windowRect.height + 1;
     }
 
-    const auto destination = [&](S32 row)
+    auto copyRows = [&](S32 rows)
         {
-            return (void*)((Addr)g_moduleState->surface.renderer + g_moduleState->pitch * row + x * sizeof(Pixel));
+            for (S32 i = 0; i < rows; ++i)
+            {
+                std::memcpy(dst, src, copyWidth);
+                src = (Pixel*)((Addr)src + widthInBytes);
+                dst = (void*)((Addr)dst + g_moduleState->pitch);
+            }
         };
 
-    if (Zoom::GetState().trackingWorldWrites())
-        for (S32 row = y; row < y + copyHeight; ++row)
-            Zoom::GetState().captureWorldWrite(destination(row), copyWidth);
-
-    ParallelRows(y, y + copyHeight, 1, [&](S32 first, S32 last)
+    if (y < g_moduleState->surface.y)
+    {
+        const S32 delta = y + copyHeight - g_moduleState->surface.y;
+        if (delta <= 0)
         {
-            for (S32 row = first; row < last; ++row)
-            {
-                const Addr wrap = row < g_moduleState->surface.y ? 0 : Screen::sizeInBytes_;
-                const Pixel* src = (Pixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (row * Screen::width_ + x) * sizeof(Pixel) - wrap);
-                std::memcpy(destination(row), src, copyWidth);
-            }
-        });
+            copyRows(copyHeight);
+        }
+        else
+        {
+            copyRows(copyHeight - delta);
 
-    RepairSurfaceRegion(x, y, x + width - 1, y + height - 1);
+            src = (Pixel*)((Addr)src - Ring::sizeInBytes_);
+
+            copyRows(delta);
+        }
+    }
+    else
+    {
+        src = (Pixel*)((Addr)src - Ring::sizeInBytes_);
+
+        copyRows(copyHeight);
+    }
 
     if (locked)
     {
@@ -1856,55 +2113,70 @@ bool copyMainSurfaceToRenderer(S32 x, S32 y, S32 width, S32 height)
     return locked;
 }
 
-static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 endY)
+// 0x10002b90
+void copyMainSurfaceToRendererWithWarFog(const S32 x, const S32 y, S32 endX, S32 endY)
 {
-    FogRenderParams fogRenderParams{};
-    FogBlockParams fogBlockParams{};
-    FogBlockParams2 fogBlockParams2{};
+    // Zoomed out, the map is larger than the screen.
+    endX = std::min(endX, RendererTarget::width_ - 1);
+    endY = std::min(endY, RendererTarget::height_ - 1);
+    if (x > endX || y > endY)
+        return;
+
+    bool locked = false;
+
+    if (g_moduleState->surface.renderer == NULL)
+    {
+        if (!lockDxSurface())
+        {
+            return;
+        }
+
+        locked = true;
+    }
 
     constexpr S32 blockSize = 8 * sizeof(DoublePixel);  // 32 bytes
     constexpr U32 blocksNumber = 8;
 
     S32 delta = (endY + 1) - y;
-    fogBlockParams2.unk04 = 0;
-    fogRenderParams.actualRgbMask = g_moduleState->initialRgbMask;
-    fogRenderParams.dstRowStride = -8 * g_moduleState->pitch + blockSize;
-    fogRenderParams.lineStep = -(S32)Screen::width_ * 16 + blockSize;
+    g_rendererState.fogBlockParams2.unk04 = 0;
+    g_rendererState.fogRenderParams.actualRgbMask = g_moduleState->initialRgbMask;
+    g_rendererState.fogRenderParams.dstRowStride = -8 * g_moduleState->pitch + blockSize;
+    g_rendererState.fogRenderParams.lineStep = -(S32)Ring::width_ * 16 + blockSize;
 
     U8* fogSrc = &g_moduleState->fogSprites[(y >> 3) + 8].unk[(x >> 4) + 8];
-    DoublePixel* src = (DoublePixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Screen::width_ * y + x) * sizeof(Pixel));
+    DoublePixel* src = (DoublePixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Ring::width_ * y + x) * sizeof(Pixel));
     DoublePixel* dst = (DoublePixel*)((Addr)g_moduleState->surface.renderer + x * sizeof(Pixel) + y * g_moduleState->pitch);
-    const Addr screenSizeInBytes = Screen::sizeInBytes_;
-    const Addr screenWidthInBytes = Screen::widthInBytes_;
+    const Addr screenSizeInBytes = Ring::sizeInBytes_;
+    const Addr screenWidthInBytes = Ring::widthInBytes_;
 
     if (y >= g_moduleState->surface.y)
         src = (DoublePixel*)((Addr)src - screenSizeInBytes);
 
     if (y >= g_moduleState->surface.y || y + delta <= g_moduleState->surface.y)
     {
-        fogBlockParams.validRowsBlockCount = delta >> 3;
-        fogBlockParams.tempBlocksCount = 0;
-        fogBlockParams2.excessRowsBlockCount = 0;
+        g_rendererState.fogBlockParams.validRowsBlockCount = delta >> 3;
+        g_rendererState.fogBlockParams.tempBlocksCount = 0;
+        g_rendererState.fogBlockParams2.excessRowsBlockCount = 0;
 
-        fogRenderParams.blocksCount = blocksNumber;
+        g_rendererState.fogRenderParams.blocksCount = blocksNumber;
     }
     else
     {
-        fogBlockParams.validRowsBlockCount = (g_moduleState->surface.y - y) >> 3;
-        fogBlockParams2.excessRowsBlockCount = (delta + y - g_moduleState->surface.y) >> 3;
+        g_rendererState.fogBlockParams.validRowsBlockCount = (g_moduleState->surface.y - y) >> 3;
+        g_rendererState.fogBlockParams2.excessRowsBlockCount = (delta + y - g_moduleState->surface.y) >> 3;
         U32 v7 = ((U8)g_moduleState->surface.y - (U8)y) & 7;
         v7 = v7 | ((8 - v7) << 8);      // v7 now is 0000 ' 0000 ' 8 - v7 ' v7, so the summ of all its bytes is always 8    
-        fogBlockParams.tempBlocksCount = v7;
+        g_rendererState.fogBlockParams.tempBlocksCount = v7;
 
-        if (fogBlockParams.validRowsBlockCount == 0)
+        if (g_rendererState.fogBlockParams.validRowsBlockCount == 0)
         {
-            fogRenderParams.lineStep += screenSizeInBytes;
-            fogRenderParams.blocksCount = v7;
-            fogBlockParams.validRowsBlockCount = 1;
-            fogBlockParams.tempBlocksCount = 0;
+            g_rendererState.fogRenderParams.lineStep += screenSizeInBytes;
+            g_rendererState.fogRenderParams.blocksCount = v7;
+            g_rendererState.fogBlockParams.validRowsBlockCount = 1;
+            g_rendererState.fogBlockParams.tempBlocksCount = 0;
         }
         else
-            fogRenderParams.blocksCount = blocksNumber;
+            g_rendererState.fogRenderParams.blocksCount = blocksNumber;
     }
 
     S32 remainingExcessRows;
@@ -1921,19 +2193,19 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                 U8* someFog = fogSrc;
                 fogSrc = someFog + sizeof(Fog);
 
-                fogRenderParams.fogPtr = someFog;
-                fogBlockParams.unk04 = ((endX + 1) - x) >> 4;
+                g_rendererState.fogRenderParams.fogPtr = someFog;
+                g_rendererState.fogBlockParams.unk04 = ((endX + 1) - x) >> 4;
 
                 do {
-                    DoublePixel fogPixel = *(DoublePixel*)((Addr)fogRenderParams.fogPtr - 2);
-                    fogPixel = (fogPixel & 0xFFFF'0000) | (*(Pixel*)((Addr)fogRenderParams.fogPtr + sizeof(Fog)));
+                    DoublePixel fogPixel = *(DoublePixel*)((Addr)g_rendererState.fogRenderParams.fogPtr - 2);
+                    fogPixel = (fogPixel & 0xFFFF'0000) | (*(Pixel*)((Addr)g_rendererState.fogRenderParams.fogPtr + sizeof(Fog)));
 
                     if (fogPixel)
                     {
                         if (fogPixel == 0x80808080)
                         {
-                            U32 j = fogRenderParams.blocksCount;
-                            ++fogRenderParams.fogPtr;
+                            U32 j = g_rendererState.fogRenderParams.blocksCount;
+                            ++g_rendererState.fogRenderParams.fogPtr;
                             while (true)
                             {
                                 do
@@ -1973,13 +2245,13 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                             // Final v27 computation
                             S32 v27 = carry + (-(S32)borrow1) - (S32)borrow2;
                             v27 = (v27 & 0xFFFF'FF00) | fogValueMidByte;
-                            fogBlockParams.unk01 = v27 >> 2;
+                            g_rendererState.fogBlockParams.unk01 = v27 >> 2;
 
                             // Compute v28 (difference between fogPixelTopByte and fogPixelHighByte)
                             S32 v28 = -(S32)(fogPixelTopByte < fogPixelHighByte);
                             fogPixelTopByte -= fogPixelHighByte;
                             v28 = (v28 & 0xFFFF'FF00) | fogPixelTopByte;
-                            fogBlockParams2.unk01 = 2 * v28;
+                            g_rendererState.fogBlockParams2.unk01 = 2 * v28;
 
                             // Compute v30 (difference between fogPixelLowByte and fogPixelLow)
                             S32 v30 = -(S32)(fogPixelLowByte < fogPixelHighByte);
@@ -1987,17 +2259,17 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                             v30 = (v30 & 0xFFFF'FF00) | fogPixelLowByte;
 
                             S32 v31 = 4 * v30;
-                            fogBlockParams2.unk02 = v31;
+                            g_rendererState.fogBlockParams2.unk02 = v31;
 
                             U32 fogOffset = ((S32)fogPixelHighByte + 0x7F) << 5;
 
-                            const U32 mask = fogRenderParams.actualRgbMask;
-                            U32 j = fogRenderParams.blocksCount;
-                            ++fogRenderParams.fogPtr;
+                            const U32 mask = g_rendererState.fogRenderParams.actualRgbMask;
+                            U32 j = g_rendererState.fogRenderParams.blocksCount;
+                            ++g_rendererState.fogRenderParams.fogPtr;
 
                             while (true)
                             {
-                                fogBlockParams2.unk04 = 0;
+                                g_rendererState.fogBlockParams2.unk04 = 0;
                                 do {
                                     U8 k = 0x10;
                                     S32 v39 = fogOffset;
@@ -2005,11 +2277,11 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                                         while ((U8)(fogOffset >> 8) != 0x20)
                                         {
                                             const U32 srcPixel = (*src & 0xFFFF) | (*src << 16);
-                                            const U32 v35 = fogBlockParams2.unk04 + (mask & srcPixel) * (U8)(fogOffset >> 8);
-                                            fogOffset += fogBlockParams2.unk01;
+                                            const U32 v35 = g_rendererState.fogBlockParams2.unk04 + (mask & srcPixel) * (U8)(fogOffset >> 8);
+                                            fogOffset += g_rendererState.fogBlockParams2.unk01;
 
                                             const U32 v37 = mask & (v35 >> 5);
-                                            fogBlockParams2.unk04 = mask & v35;
+                                            g_rendererState.fogBlockParams2.unk04 = mask & v35;
 
                                             v31 = v37 >> 16;
                                             *(Pixel*)dst = (Pixel)(v31 | v37);
@@ -2023,7 +2295,7 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                                         if (k == 0)
                                             break;
 
-                                        fogOffset += fogBlockParams2.unk01;
+                                        fogOffset += g_rendererState.fogBlockParams2.unk01;
                                         *(Pixel*)dst = (Pixel)v31;
 
                                         dst = (DoublePixel*)((Addr)dst + sizeof(Pixel));
@@ -2031,10 +2303,10 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                                         --k;
                                     } while (k);
 
-                                    fogOffset = fogBlockParams2.unk02 + v39;
+                                    fogOffset = g_rendererState.fogBlockParams2.unk02 + v39;
                                     src = (DoublePixel*)((Addr)src + screenWidthInBytes - blockSize);
                                     dst = (DoublePixel*)((Addr)dst + g_moduleState->pitch - blockSize);
-                                    fogBlockParams2.unk01 += fogBlockParams.unk01;
+                                    g_rendererState.fogBlockParams2.unk01 += g_rendererState.fogBlockParams.unk01;
 
                                     --j;
                                 } while (j & 0xFF);
@@ -2047,8 +2319,8 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                     }
                     else
                     {
-                        U32 j = fogRenderParams.blocksCount;
-                        ++fogRenderParams.fogPtr;
+                        U32 j = g_rendererState.fogRenderParams.blocksCount;
+                        ++g_rendererState.fogRenderParams.fogPtr;
                         const DoublePixel mask = *(DoublePixel*)&g_moduleState->invActualColorBits;
                         while (true)
                         {
@@ -2074,59 +2346,32 @@ static void copyWarFogRows(const S32 x, const S32 y, const S32 endX, const S32 e
                         }
                     }
 
-                    src = (DoublePixel*)((Addr)src + (Addr)fogRenderParams.lineStep);
-                    dst = (DoublePixel*)((Addr)dst + (Addr)fogRenderParams.dstRowStride);
-                    --fogBlockParams.unk04;
-                } while (fogBlockParams.unk04);
+                    src = (DoublePixel*)((Addr)src + (Addr)g_rendererState.fogRenderParams.lineStep);
+                    dst = (DoublePixel*)((Addr)dst + (Addr)g_rendererState.fogRenderParams.dstRowStride);
+                    --g_rendererState.fogBlockParams.unk04;
+                } while (g_rendererState.fogBlockParams.unk04);
 
                 src = (DoublePixel*)((Addr)srcTemp + screenWidthInBytes * 8);
                 dst = (DoublePixel*)((Addr)dstTemp + (Addr)g_moduleState->pitch * 8);
-                --fogBlockParams.validRowsBlockCount;
-            } while (fogBlockParams.validRowsBlockCount);
+                --g_rendererState.fogBlockParams.validRowsBlockCount;
+            } while (g_rendererState.fogBlockParams.validRowsBlockCount);
 
-            if ((fogBlockParams.tempBlocksCount & 0xFF) == 0)
+            if ((g_rendererState.fogBlockParams.tempBlocksCount & 0xFF) == 0)
                 break;
 
-            fogRenderParams.blocksCount = fogBlockParams.tempBlocksCount;
-            fogRenderParams.lineStep = screenSizeInBytes - screenWidthInBytes * 8 + blockSize;
-            fogBlockParams.validRowsBlockCount = 1;
-            fogBlockParams.tempBlocksCount = 0;
+            g_rendererState.fogRenderParams.blocksCount = g_rendererState.fogBlockParams.tempBlocksCount;
+            g_rendererState.fogRenderParams.lineStep = screenSizeInBytes - screenWidthInBytes * 8 + blockSize;
+            g_rendererState.fogBlockParams.validRowsBlockCount = 1;
+            g_rendererState.fogBlockParams.tempBlocksCount = 0;
         }
 
-        fogRenderParams.lineStep = -(S32)screenWidthInBytes * 8 + blockSize;
-        remainingExcessRows = fogBlockParams2.excessRowsBlockCount;
-        fogBlockParams.validRowsBlockCount = remainingExcessRows;
-        fogBlockParams2.excessRowsBlockCount = 0;
-        fogRenderParams.blocksCount = blocksNumber;
+        g_rendererState.fogRenderParams.lineStep = -(S32)screenWidthInBytes * 8 + blockSize;
+        remainingExcessRows = g_rendererState.fogBlockParams2.excessRowsBlockCount;
+        g_rendererState.fogBlockParams.validRowsBlockCount = remainingExcessRows;
+        g_rendererState.fogBlockParams2.excessRowsBlockCount = 0;
+        g_rendererState.fogRenderParams.blocksCount = blocksNumber;
         src = (DoublePixel*)((Addr)src - screenSizeInBytes);
     } while (remainingExcessRows);
-
-}
-
-// 0x10002b90
-void copyMainSurfaceToRendererWithWarFog(const S32 x, const S32 y, const S32 endX, const S32 endY)
-{
-    bool locked = false;
-
-    if (g_moduleState->surface.renderer == NULL)
-    {
-        if (!lockDxSurface())
-        {
-            return;
-        }
-
-        locked = true;
-    }
-
-    if (Zoom::GetState().trackingWorldWrites())
-        for (S32 row = y; row <= endY; ++row)
-            Zoom::GetState().captureWorldWrite(
-                static_cast<Pixel*>(g_moduleState->surface.renderer) + row * (g_moduleState->pitch / sizeof(Pixel)) + x,
-                static_cast<size_t>(endX - x + 1) * sizeof(Pixel));
-
-    ParallelRows(y, endY + 1, 8, [&](S32 first, S32 last) { copyWarFogRows(x, first, endX, last - 1); });
-
-    RepairSurfaceRegion(x, y, endX, endY);
 
     if (locked)
     {
@@ -2134,23 +2379,11 @@ void copyMainSurfaceToRendererWithWarFog(const S32 x, const S32 y, const S32 end
     }
 }
 
-void scaleWorldToPresentation(const Pixel* world, int worldPitch, Pixel* destination, int destinationPitch,
-                              const Zoom::Transform& transform, Pixel* scratch)
-{
-    std::atomic<int> band{};
-    ParallelRows(transform.destination.y, transform.destination.y + transform.destination.height, 1,
-        [&](int first, int last)
-        {
-            Zoom::ScaleSharp16(world, worldPitch, destination, destinationPitch, transform,
-                scratch + Zoom::ScaleScratchSize(transform.destination.width) * band++, first, last);
-        });
-}
-
 // 0x10002fb0
 void blendMainSurfaceWithWarFog(const S32 x, const S32 y, const S32 endX, const S32 endY)
 {
-    const Addr screenSizeInBytes = Screen::sizeInBytes_;
-    const Addr screenWidthInBytes = Screen::widthInBytes_;
+    const Addr screenSizeInBytes = Ring::sizeInBytes_;
+    const Addr screenWidthInBytes = Ring::widthInBytes_;
 
     constexpr S32 blockSize = 8 * sizeof(DoublePixel);  // 32 bytes
     constexpr U32 blocksNumber = 8;
@@ -2159,10 +2392,10 @@ void blendMainSurfaceWithWarFog(const S32 x, const S32 y, const S32 endX, const 
     g_rendererState.fogBlockParams2.unk04 = 0;
     g_rendererState.fogRenderParams.actualRgbMask = g_moduleState->initialRgbMask;
     g_rendererState.fogRenderParams.dstRowStride = -8 * g_moduleState->pitch + blockSize;
-    g_rendererState.fogRenderParams.lineStep = -(S32)Screen::width_ * 16 + blockSize;
+    g_rendererState.fogRenderParams.lineStep = -(S32)Ring::width_ * 16 + blockSize;
 
     U8* fogSrc = &g_moduleState->fogSprites[(y >> 3) + 8].unk[(x >> 4) + 8];
-    DoublePixel* src = (DoublePixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Screen::width_ * y + x) * sizeof(Pixel));
+    DoublePixel* src = (DoublePixel*)((Addr)g_rendererState.surfaces.main + g_moduleState->surface.offset + (Ring::width_ * y + x) * sizeof(Pixel));
 
     if (y >= g_moduleState->surface.y)
         src = (DoublePixel*)((Addr)src - screenSizeInBytes);
@@ -2269,7 +2502,6 @@ void blendMainSurfaceWithWarFog(const S32 x, const S32 y, const S32 endX, const 
                             {
                                 g_rendererState.fogBlockParams2.unk04 = 0;
                                 do {
-                                    Zoom::GetState().captureWorldWrite(src, blockSize);
                                     U8 k = 0x10;
                                     S32 v39 = fogOffset;
                                     do {
@@ -2321,7 +2553,6 @@ void blendMainSurfaceWithWarFog(const S32 x, const S32 y, const S32 endX, const 
                         {
                             do
                             {
-                                Zoom::GetState().captureWorldWrite(src, blockSize);
                                 src[0] = mask & (src[0] >> 1);
                                 src[1] = mask & (src[1] >> 1);
                                 src[2] = mask & (src[2] >> 1);
@@ -2417,13 +2648,12 @@ void drawBackSurfaceText(const S32 x, const S32 y, const char* const str, const 
 // 0x10003420
 void drawSurfacePaletteRhomb(const S32 angle_0, const S32 angle_1, const S32 angle_2, const S32 angle_3, S32 tx, S32 ty, const S32 stride, const ImagePaletteTile* const tile, Pixel* const output)
 {
-    Zoom::GetState().captureWholeWorld();
     // Tile height: 32
     // Tile width: 63
 
-    const Addr screenSizeInBytes = Screen::sizeInBytes_;
+    const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
-    g_rendererState.tile.stencil = (Pixel*)((Addr)output + g_moduleState->surface.offset % Screen::widthInBytes_ + screenSizeInBytes);
+    g_rendererState.tile.stencil = (Pixel*)((Addr)output + g_moduleState->surface.offset % Ring::widthInBytes_ + screenSizeInBytes);
     g_rendererState.tile.rect.x = g_moduleState->windowRect.x + TILE_SIZE_HEIGHT + 1;
     g_rendererState.tile.rect.y = g_moduleState->windowRect.y;
     g_rendererState.tile.rect.width = g_moduleState->windowRect.width + TILE_SIZE_HEIGHT + 1;
@@ -2687,11 +2917,10 @@ void drawSurfacePaletteRhomb(const S32 angle_0, const S32 angle_1, const S32 ang
 // 0x1000381e
 void shadeSurfaceRhomb(const S32 angle_0, const S32 angle_1, const S32 angle_2, const S32 angle_3, S32 tx, S32 ty, const S32 stride, Pixel* const output)
 {
-    Zoom::GetState().captureWholeWorld();
-    const Addr screenSizeInBytes = Screen::sizeInBytes_;
+    const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
     const U32 colorMask = ((U32)g_moduleState->actualGreenMask << 16) | g_moduleState->actualBlueMask | g_moduleState->actualRedMask;
-    g_rendererState.tile.stencil = (Pixel*)((Addr)output + g_moduleState->surface.offset % Screen::widthInBytes_ + screenSizeInBytes);
+    g_rendererState.tile.stencil = (Pixel*)((Addr)output + g_moduleState->surface.offset % Ring::widthInBytes_ + screenSizeInBytes);
     g_rendererState.tile.rect.x = g_moduleState->windowRect.x + TILE_SIZE_HEIGHT + 1;
     g_rendererState.tile.rect.y = g_moduleState->windowRect.y;
     g_rendererState.tile.rect.width = g_moduleState->windowRect.width + TILE_SIZE_HEIGHT + 1;
@@ -2954,10 +3183,9 @@ void shadeSurfaceRhomb(const S32 angle_0, const S32 angle_1, const S32 angle_2, 
 // 0x10003C48
 void cleanSurfaceRhomb(const S32 angle_0, const S32 angle_1, const S32 angle_2, const S32 angle_3, S32 tx, S32 ty, const S32 stride, const ImagePaletteTile* const tile, Pixel* const output)
 {
-    Zoom::GetState().captureWholeWorld();
-    const Addr screenSizeInBytes = Screen::sizeInBytes_;
+    const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
-    g_rendererState.tile.stencil = (Pixel*)((Addr)output + g_moduleState->surface.offset % Screen::widthInBytes_ + screenSizeInBytes);
+    g_rendererState.tile.stencil = (Pixel*)((Addr)output + g_moduleState->surface.offset % Ring::widthInBytes_ + screenSizeInBytes);
     g_rendererState.tile.rect.x = g_moduleState->windowRect.x + TILE_SIZE_HEIGHT + 1;
     g_rendererState.tile.rect.y = g_moduleState->windowRect.y;
     g_rendererState.tile.rect.width = g_moduleState->windowRect.width + TILE_SIZE_HEIGHT + 1;
@@ -3184,10 +3412,9 @@ void cleanSurfaceRhomb(const S32 angle_0, const S32 angle_1, const S32 angle_2, 
 // 0x10004016
 void drawSurfaceMaskRhomb(S32 x, S32 y, const S32 stride, const S32 mask, Pixel* const surface)
 {
-    Zoom::GetState().captureWholeWorld();
-    const Addr screenSizeInBytes = Screen::sizeInBytes_;
+    const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
-    g_rendererState.tile.stencil = (Pixel*)((Addr)surface + g_moduleState->surface.offset % Screen::widthInBytes_ + screenSizeInBytes);
+    g_rendererState.tile.stencil = (Pixel*)((Addr)surface + g_moduleState->surface.offset % Ring::widthInBytes_ + screenSizeInBytes);
     g_rendererState.tile.rect.x = g_moduleState->windowRect.x + TILE_SIZE_HEIGHT + 1;
     g_rendererState.tile.rect.y = g_moduleState->windowRect.y;
     g_rendererState.tile.rect.width = g_moduleState->windowRect.width + TILE_SIZE_HEIGHT + 1;
@@ -3437,7 +3664,7 @@ void drawBackSurfaceRhombsPaletteSprite(S32 x, S32 y, const ImagePaletteSprite* 
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -3466,7 +3693,6 @@ void drawBackSurfaceRhombsPaletteSprite(S32 x, S32 y, const ImagePaletteSprite* 
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -3629,7 +3855,7 @@ void drawBackSurfaceRhombsPaletteSprite2(S32 x, S32 y, const ImagePaletteSprite*
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -3658,7 +3884,6 @@ void drawBackSurfaceRhombsPaletteSprite2(S32 x, S32 y, const ImagePaletteSprite*
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -3823,7 +4048,7 @@ void drawBackSurfaceRhombsPaletteShadedSprite(S32 x, S32 y, U16 level, const Ima
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -3852,7 +4077,6 @@ void drawBackSurfaceRhombsPaletteShadedSprite(S32 x, S32 y, U16 level, const Ima
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -4039,7 +4263,7 @@ void drawMainSurfacePaletteSpriteStencil(S32 x, S32 y, U16 level, const Pixel* c
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -4068,7 +4292,6 @@ void drawMainSurfacePaletteSpriteStencil(S32 x, S32 y, U16 level, const Pixel* c
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -4222,7 +4445,7 @@ void drawMainSurfacePaletteSpriteCompact(S32 x, S32 y, const Pixel* palette, con
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -4251,7 +4474,6 @@ void drawMainSurfacePaletteSpriteCompact(S32 x, S32 y, const Pixel* palette, con
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -4389,7 +4611,7 @@ void drawMainSurfaceVanishingPaletteSprite(S32 x, S32 y, const S32 vanishOffset,
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -4418,7 +4640,6 @@ void drawMainSurfaceVanishingPaletteSprite(S32 x, S32 y, const S32 vanishOffset,
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -4527,6 +4748,39 @@ void drawMainSurfaceVanishingPaletteSprite(S32 x, S32 y, const S32 vanishOffset,
     }
 }
 
+// Fills a sprite run with one pixel. Runs are short (fill runs average about 2 pixels), and
+// std::fill_n compiles to rep stos, whose start-up costs more than the stores themselves.
+// Two overlapping stores per size class write exactly [pixels, pixels + count).
+static inline void fillPixelRun(Pixel* const pixels, const ptrdiff_t count, const Pixel pixel)
+{
+    if (count < 2)
+    {
+        if (count == 1)
+            pixels[0] = pixel;
+        return;
+    }
+
+    const DoublePixel doublePixel = pixel * 0x10001u;
+    if (count < 4)
+    {
+        std::memcpy(pixels, &doublePixel, sizeof(doublePixel));
+        std::memcpy(pixels + count - 2, &doublePixel, sizeof(doublePixel));
+        return;
+    }
+
+    const __m128i value = _mm_set1_epi32((int)doublePixel);
+    if (count < 8)
+    {
+        _mm_storel_epi64((__m128i*)pixels, value);
+        _mm_storel_epi64((__m128i*)(pixels + count - 4), value);
+        return;
+    }
+
+    for (ptrdiff_t i = 0; i + 8 < count; i += 8)
+        _mm_storeu_si128((__m128i*)(pixels + i), value);
+    _mm_storeu_si128((__m128i*)(pixels + count - 8), value);
+}
+
 // 0x1000579c
 void drawBackSurfacePalletteSprite(S32 x, S32 y, const Pixel* const palette, const ImagePaletteSprite* const sprite)
 {
@@ -4542,6 +4796,11 @@ void drawBackSurfacePalletteSprite(S32 x, S32 y, const Pixel* const palette, con
 
     x += sprite->x;
     y += sprite->y;
+
+    // Skip sprites beside the drawing rectangle: their rows would still be walked.
+    if (x > g_moduleState->windowRect.width
+        || (sprite->width >= 0 && x + sprite->width + 1 <= g_moduleState->windowRect.x))
+        return;
 
     // Skip the necessary number of rows from the top of the image
     // in case the sprite starts above the allowed drawing rectangle.
@@ -4575,7 +4834,7 @@ void drawBackSurfacePalletteSprite(S32 x, S32 y, const Pixel* const palette, con
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x    = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -4604,7 +4863,6 @@ void drawBackSurfacePalletteSprite(S32 x, S32 y, const Pixel* const palette, con
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -4667,7 +4925,7 @@ void drawBackSurfacePalletteSprite(S32 x, S32 y, const Pixel* const palette, con
                         {
                             const Pixel pixel = palette[indx];
 
-                            std::fill_n(sx, availCount, pixel);
+                            fillPixelRun(sx, availCount, pixel);
                         }
 
                         pixels = (ImagePaletteSpritePixel*)((Addr)pixels + sizeof(ImagePaletteSpritePixel));
@@ -4772,7 +5030,7 @@ void drawBackSurfacePaletteSpriteAndStencil(S32 x, S32 y, U16 level, const Pixel
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -4801,7 +5059,6 @@ void drawBackSurfacePaletteSpriteAndStencil(S32 x, S32 y, U16 level, const Pixel
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -4943,6 +5200,11 @@ void drawBackSurfacePaletteShadedSprite(S32 x, S32 y, U16 level, const Pixel* co
     x = x + sprite->x;
     y = y + sprite->y;
 
+    // Skip sprites beside the drawing rectangle: their rows would still be walked.
+    if (x > g_moduleState->windowRect.width
+        || (sprite->width >= 0 && x + sprite->width + 1 <= g_moduleState->windowRect.x))
+        return;
+
     // Skip the necessary number of rows from the top of the image
     // in case the sprite starts above the allowed drawing rectangle.
     if (y < g_moduleState->windowRect.y)
@@ -4975,7 +5237,7 @@ void drawBackSurfacePaletteShadedSprite(S32 x, S32 y, U16 level, const Pixel* co
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -5004,7 +5266,6 @@ void drawBackSurfacePaletteShadedSprite(S32 x, S32 y, U16 level, const Pixel* co
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -5161,7 +5422,7 @@ void drawMainSurfacePaletteSprite(S32 x, S32 y, const Pixel* const palette, cons
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -5190,7 +5451,6 @@ void drawMainSurfacePaletteSprite(S32 x, S32 y, const Pixel* const palette, cons
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -5347,7 +5607,7 @@ void drawMainSurfaceSprite(S32 x, S32 y, const ImageSprite* const sprite)
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -5376,7 +5636,6 @@ void drawMainSurfaceSprite(S32 x, S32 y, const ImageSprite* const sprite)
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };
                 ImageSpritePixel* pixels = (ImageSpritePixel*)content;
 
@@ -5513,7 +5772,7 @@ void drawMainSurfaceAnimationSprite(S32 x, S32 y, const AnimationPixel* palette,
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -5542,7 +5801,6 @@ void drawMainSurfaceAnimationSprite(S32 x, S32 y, const AnimationPixel* palette,
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -5705,7 +5963,7 @@ void drawMainSurfaceAnimationSpriteStencil(S32 x, S32 y, U16 level, const Animat
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -5734,7 +5992,6 @@ void drawMainSurfaceAnimationSpriteStencil(S32 x, S32 y, U16 level, const Animat
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -5908,7 +6165,7 @@ void drawMainSurfacePaletteSpriteFrontStencil(S32 x, S32 y, U16 level, const Pix
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -5937,7 +6194,6 @@ void drawMainSurfacePaletteSpriteFrontStencil(S32 x, S32 y, U16 level, const Pix
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -6120,7 +6376,7 @@ void drawMainSurfacePaletteSpriteBackStencil(S32 x, S32 y, U16 level, const Pixe
     if (draw)
     {
         const Addr linesStride = (Addr)(g_moduleState->surface.stride * y);
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)g_rendererState.surfaces.main
             + g_moduleState->surface.offset + linesStride + (Addr)(x * sizeof(Pixel)));
@@ -6153,7 +6409,6 @@ void drawMainSurfacePaletteSpriteBackStencil(S32 x, S32 y, U16 level, const Pixe
             while (g_rendererState.sprite.height > 0)
             {
                 chessPixel ^= 1;
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -6335,7 +6590,7 @@ void drawMainSurfaceShadowSprite(S32 x, S32 y, const DoublePixel shadePixel, con
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -6364,7 +6619,6 @@ void drawMainSurfaceShadowSprite(S32 x, S32 y, const DoublePixel shadePixel, con
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -6462,6 +6716,11 @@ void drawBackSurfaceShadowSprite(S32 x, S32 y, const DoublePixel shadePixel, con
     x += sprite->x;
     y += sprite->y;
 
+    // Skip sprites beside the drawing rectangle: their rows would still be walked.
+    if (x > g_moduleState->windowRect.width
+        || (sprite->width >= 0 && x + sprite->width + 1 <= g_moduleState->windowRect.x))
+        return;
+
     // Skip the necessary number of rows from the top of the image
     // in case the sprite starts above the allowed drawing rectangle.
     if (y < g_moduleState->windowRect.y)
@@ -6494,7 +6753,7 @@ void drawBackSurfaceShadowSprite(S32 x, S32 y, const DoublePixel shadePixel, con
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.back;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -6523,7 +6782,6 @@ void drawBackSurfaceShadowSprite(S32 x, S32 y, const DoublePixel shadePixel, con
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -6653,7 +6911,7 @@ void drawMainSurfaceAdjustedSprite(S32 x, S32 y, U16 level, const ImagePaletteSp
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -6682,7 +6940,6 @@ void drawMainSurfaceAdjustedSprite(S32 x, S32 y, U16 level, const ImagePaletteSp
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -6855,7 +7112,7 @@ void drawMainSurfaceActualSprite(S32 x, S32 y, U16 level, const Pixel* const pal
     {
         const Addr linesStride = g_moduleState->surface.stride * y;
         const Pixel* surfaceOffset = g_rendererState.surfaces.main;
-        const Addr screenSizeInBytes = Screen::sizeInBytes_;
+        const Addr screenSizeInBytes = Ring::sizeInBytes_;
 
         g_rendererState.sprite.x = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * x);
         g_rendererState.sprite.minX = (Pixel*)((Addr)surfaceOffset + g_moduleState->surface.offset + linesStride + sizeof(Pixel) * g_moduleState->windowRect.x);
@@ -6884,7 +7141,6 @@ void drawMainSurfaceActualSprite(S32 x, S32 y, U16 level, const Pixel* const pal
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many pixels we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7113,7 +7369,6 @@ void drawUiSprite(S32 x, S32 y, const ImagePaletteSprite* const sprite, const vo
             {
                 while (g_rendererState.sprite.height > 0)
                 {
-                    CaptureSpriteRow();
                     ptrdiff_t skip{ 0 };
                     ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7216,7 +7471,6 @@ void drawUiSprite(S32 x, S32 y, const ImagePaletteSprite* const sprite, const vo
             {
                 while (g_rendererState.sprite.height > 0)
                 {
-                    CaptureSpriteRow();
                     ptrdiff_t skip{ 0 };
                     ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7332,7 +7586,6 @@ void drawUiSprite(S32 x, S32 y, const ImagePaletteSprite* const sprite, const vo
             {
                 while (g_rendererState.sprite.height > 0)
                 {
-                    CaptureSpriteRow();
                     ptrdiff_t skip{ 0 };
                     ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7425,7 +7678,6 @@ void drawUiSprite(S32 x, S32 y, const ImagePaletteSprite* const sprite, const vo
             {
                 while (g_rendererState.sprite.height > 0)
                 {
-                    CaptureSpriteRow();
                     ptrdiff_t skip{ 0 };
                     ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7621,7 +7873,6 @@ void markUiWithButtonType(S32 x, S32 y, const ImagePaletteSprite* const sprite, 
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many elements we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7785,7 +8036,6 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
         {
             while (g_rendererState.sprite.height > 0)
             {
-                CaptureSpriteRow();
                 ptrdiff_t skip{ 0 };       // How many elements we should skip if pixels->count was bigger than diff between minX and sx
                 ImagePaletteSpritePixel* pixels = (ImagePaletteSpritePixel*)content;
 
@@ -7841,7 +8091,7 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
                                 const DoublePixel res = ((DoublePixel)sx[i] << 16) | sx[i];
                                 const DoublePixel mask = g_rendererState.sprite.colorMask & (((g_rendererState.sprite.colorMask & res) * vanishLevel) >> 5);
 
-                                putVanishing(&sx[i], pixel, (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16))), vanishLevel);
+                                sx[i] = (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16)));
                             }
                         }
 
@@ -7852,7 +8102,7 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
 
                         for (ptrdiff_t i = 0; i < availCount; ++i)
                         {
-                            const U8 indx = pixels->pixels[skip + i];
+                            const U8 indx = pixels->pixels[0];
                             const Pixel pixel = palette[indx];
 
                             const DoublePixel res2 = ((DoublePixel)pixel << 16) | pixel;
@@ -7861,7 +8111,7 @@ void drawVanishingUiSprite(S32 x, S32 y, const S32 vanishLevel, const Pixel* pal
                             const DoublePixel res = ((DoublePixel)sx[i] << 16) | sx[i];
                             const DoublePixel mask = g_rendererState.sprite.colorMask & (((g_rendererState.sprite.colorMask & res) * vanishLevel) >> 5);
 
-                            putVanishing(&sx[i], pixel, (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16))), vanishLevel);
+                            sx[i] = (Pixel)((mask | (mask >> 16)) + (mask2 | (mask2 >> 16)));
                         }
 
                         pixels = (ImagePaletteSpritePixel*)((Addr)pixels + sizeof(ImagePaletteSpritePixel) + (count - 1) * sizeof(pixels->pixels));

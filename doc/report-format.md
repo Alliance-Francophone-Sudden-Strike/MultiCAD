@@ -1,8 +1,8 @@
 # MultiCAD match report format
 
-What the library sends, what each field is worth, and what a server can rely on.
-Counterpart to the integration brief; where the two disagree, this one
-describes what the code actually does.
+What the library sends after a multiplayer match, what each field is worth, and
+what a server can rely on. Lobbies are announced separately, see
+[lobby-format.md](lobby-format.md).
 
 ## 1. Transport
 
@@ -127,8 +127,8 @@ value. Read it together with section 7.
 | `mod` | string | `""` | **usually** | free text, see below |
 | `date` | ISO-8601 UTC | `""` | **no** | when *this client* sent it |
 | `startedAt` | ISO-8601 UTC | `""` | **no** | match start on *this machine*, see 5 |
-| `map` | string | `""` | yes when set | map file name without `.smm`, UTF-8, ≤64 bytes |
-| `mapScheme` | int | `-1` | yes when set | `0` summer, `1` winter, `2` sea, `3` desert |
+| `map` | string | `""` | yes when set | map file name without `.smm`, UTF-8, ≤64 bytes; after a saved game was continued see 6 |
+| `mapScheme` | int | `-1` | yes when set | `0` summer, `1` winter, `2` sea, `3` desert; mods add more, see below |
 | `durationSeconds` | int | `0` | **no** | `0` means unread, not a zero-length match |
 | `reporter.netId` | int | `-1` | no - by design | which player sent this, see 8 |
 | `players[]` | array | — | **mostly** | 1-12 rows, unordered, see below |
@@ -138,9 +138,9 @@ Inside `players[i]`:
 | field | type | empty value | agrees | notes |
 |---|---|---|---|---|
 | `name` | string | `""` | yes | nickname, **not unique**, see 6 |
-| `netId` | int | — | **yes** | 2-byte session player id, `0..65535` |
-| `country` | int | `-1` | **usually** | nation number `0..254`, meaning is per-`mod` |
-| `team` | int | — | yes | opaque grouping key, read raw from the record |
+| `netId` | int | — | **yes** | the player's lobby colour as RGB565, `0..65535`; unique within a match, see 7 |
+| `country` | int | `-1` | **usually** | nation number `0..254`, meaning is per-`mod`; SS1 see 10 |
+| `team` | int | `-1` | yes; SS1 **usually** | opaque grouping key; SS1 see 10 |
 | `score` | int | — | yes | matches the game's own results screen |
 | `destroyed` | object | — | yes | 8 branches, all always present |
 | `lost` | object | — | yes | same 8 branches |
@@ -158,20 +158,23 @@ free text set by whoever packaged the mod, and can differ between two installs o
 the same mod. Treat it as a label, and see the warning in 8 about fingerprinting
 on it.
 
-**`players[]` rows are not guaranteed to be human players.** The library drops
-rows absent from the lobby snapshot, but when no snapshot was captured it keeps
-every occupied record slot — which on the host can include AI and neutral
-factions. Such rows show `country: -1` and `outcome: "unknown"` while real rows
-carry verdicts; use that as the heuristic if you need one. This also means the
-*row set itself* can differ between host and client.
+**`mapScheme` is the map's landscape**, `Scheme<mapScheme + 1>` in the ini of an
+SS2 based game. A mod can replace the first four and add its own: in RWG 3.6 `6`
+is a second desert, and FMRM goes up to `28`. Read it together with `mod`.
+In SS2 based games, versions up to 1.1.1 sent the weather here instead (`0` clear,
+`1` fog, `2` rain, `3` snow), which is `0` on nearly every map.
+
+**`players[]` holds everyone who took a seat**, observers included. Versions up to
+1.1.1 could also send rows left over from an earlier match or single-player
+mission: a player listed twice, or `Enemy` and `Neutral` when the lobby snapshot
+was missed. Such rows show `outcome: "unknown"`, and differ between clients.
 
 **Timestamps** are always `YYYY-MM-DDTHH:MM:SS.mmmZ` — three-digit milliseconds,
 always `Z` — or `""`.
 
-**Lengths.** `map` and `installId` are cut at 64 UTF-8 bytes (`map` on a character
-boundary, so it stays valid UTF-8). `name` comes from a 32-byte game field and can
-reach ~64 bytes once converted. `mod`, `date` and `startedAt` are cut at 64 bytes
-*before* conversion, so their UTF-8 form can exceed 64. Size columns generously.
+**Lengths.** Every string is cut at 64 UTF-8 bytes, on a character boundary, so it
+stays valid UTF-8. `name` comes from a 32-byte game field. Versions up to 1.1.1 cut
+all but `map` and `installId` *before* conversion, so theirs can exceed 64.
 
 ## 4. `installId`
 
@@ -179,7 +182,6 @@ Stored in the game's own ini as `[Game] InstallId` — the only store, no file o
 registry copy. It is therefore **per install, not per machine**: two copies of the
 game on one machine each get their own, and can corroborate each other. Copying a
 game folder carries the id along, so both copies then look like one install.
-Accepted behaviour, per the integration brief, 3.1.
 
 **Do not validate it as a UUID.** A freshly generated one is a v4 UUID, but any
 value already in the ini is accepted as long as it is 1-64 printable ASCII
@@ -192,7 +194,8 @@ read "two different `installId`s" as proof that two people played.
 
 If the ini cannot be written (read-only game folder) a throwaway id is generated
 **per report**, so that install looks like a stream of distinct ones. Nothing on
-the wire flags this, and there is no local log to notice it by — see 10.
+the wire flags this, and a folder that cannot be written has no `multicad.log`
+to notice it by either.
 
 ## 5. Time
 
@@ -216,26 +219,32 @@ fingerprint, and keep a group open for late arrivals.
 
 ## 6. Names and ids
 
-`map` is the map's file name, converted from the local code page to UTF-8.
+`map` is the map's file name, converted from the local code page to UTF-8. A saved
+game does not hold it. When one is continued, `map` is the map named in the file name
+of a save MultiCAD made (`autosave ...`, `dropped ...`), and empty for a save the
+player named, or if that map is not in the client's map folder.
 
 `name` is different, in two ways that both matter.
 
-**Encoding.** Nicknames are read out of game memory and converted from the
-machine's **ANSI code page** to UTF-8. Two clients with different locales can
-produce different bytes for the same non-ASCII nickname.
+**Encoding.** Nicknames are read out of game memory. Every game but Sudden Strike 1.0
+and its HD 1.1 holds them in UTF-8, which is sent as it is. Any other bytes are
+converted from the machine's **ANSI code page**, so two clients with different
+locales can send the same non-ASCII nickname differently. Versions up to 1.1.1
+converted the UTF-8 ones too: `Вася` arrives from them as `Р’Р°СЃСЏ`.
 
 **Uniqueness.** Nothing stops two players choosing the same nickname, and it
 happens. Their rows stay distinct and their `outcome` is still resolved correctly,
-because verdicts are matched by `netId`. But `country` is matched to the lobby *by
-name*, so both rows get the first match's nation — and if the two players' rows
-cannot be told apart by id for some reason, both fall back to `"unknown"`.
+because verdicts are matched by `netId`. But `country` — and in SS1 `team` — is
+matched to the lobby *by name*, so both rows get the first match's value — and if
+the two players' rows cannot be told apart by id for some reason, both fall back
+to `"unknown"`.
 
 **Consequence: never key on a nickname** — not for hashing, not for identifying a
 row, not for fingerprinting. Use `netId`.
 
 ## 7. What actually agrees between clients
 
-Measured across several 2-client matches on both supported games.
+Measured in matches of two players on two teams.
 
 **Reliable:** `netId`, `team`, `score`, `destroyed`, `lost`, `outcome`, `left`.
 In matches where both clients saw the same roster, these came back identical every
@@ -243,23 +252,26 @@ time.
 
 **Can legitimately differ:**
 
-- **The row set.** Host-only AI/neutral slots have been observed producing a
-  4-row report from the host and a 2-row report from the client of the same match.
+- **The row set**, from versions up to 1.1.1 only: rows left over from an earlier
+  match have been observed producing a 4-row report from the host and a 2-row
+  report from the client of the same match.
 - `country` — from a per-client lobby snapshot; `-1` when it was missed.
+- `team`, in SS1 only — from the same snapshot; `-1` when it was missed.
 - `map`, `mapScheme` — normally identical, but either can be empty on a client
   that missed its capture window, and `map` differs if a player renamed the file.
 - `mod` — free text from each install's ini.
 - `date`, `startedAt`, `durationSeconds` — by design.
 - `name` bytes, across locales (6).
 
-**`netId` is a session slot, not a player identity.** The same two values recurred
-across sessions but bound to the *opposite* players in a later match:
+**`netId` is the player's lobby colour, not a player identity.** It is the colour
+picked in the lobby, packed as RGB565: `49249` is the first colour (red), `6356` the
+second (blue). The host never gives two seats the same colour, and the value travels
+to every client with the roster, so within one match it names a row and every
+report agrees on it. Across matches it says nothing about who played: the same two
+values recurred but bound to the *opposite* players in a later match -
 `Player3-4=49249, Player3-5=6356` came back as `Player3-5=49249,
-Player3-4=6356`. Safe to fingerprint one match with; useless for tracking a player
-across matches.
-
-Only 2-player matches have been played. Larger rosters, and matches with more than
-two teams, are untested.
+Player3-4=6356` once they had picked each other's colours. Safe to fingerprint one
+match with; useless for tracking a player across matches.
 
 ## 8. Suggested server-side validation
 
@@ -280,7 +292,8 @@ two teams, are untested.
    every client reliably agrees on. Do **not** include timestamps, nicknames, or
    `country`. Including `mod`, `map` or `mapScheme` is tempting but each can be
    empty or `-1` on one client and set on another, which silently prevents
-   corroboration — if you use them, treat `""` and `-1` as wildcards.
+   corroboration — if you use them, treat `""` and `-1` as wildcards. The same
+   holds for an SS1 `team` of `-1`.
 7. Group by that fingerprint; treat a match as corroborated when two reports carry
    different `reporter.netId` **and** different `installId`.
 8. Reconcile small disagreements rather than rejecting: prefer each player's own
@@ -296,29 +309,23 @@ and rosters that never corroborate elsewhere.
 
 ## 9. Not sent
 
-- **`battleId`** — you recompute a fingerprint anyway, so a client-computed hash
-  adds no information and one more way to disagree. The library needs no SHA-256.
+- **a match id** such as `battleId` — you compute a fingerprint anyway (8), so a
+  client-computed one adds no information and one more way to disagree.
 - **column totals** — derivable.
 - **anything identifying the machine** — no IP, MAC or hostname.
 
-## 10. Version support and diagnostics
+## 10. Versions
 
-| version | behaviour |
-|---|---|
-| Sudden Strike: Resource War v2.4, incl. RWG 1.0-3.6 and RWG Truth of War | full report |
-| Sudden Strike 2 v2.2, Hidden Stroke 2, FMRM 2.1.5.3 | full report |
-| everything else | nothing sent |
+Every game MultiCAD supports sends reports, see the
+[README](../README.md#supported-games). A report does not say which game sent it;
+`mod` is the only hint. A game build MultiCAD does not recognise sends nothing.
 
-Both supported families are confirmed in play: two clients, corroborating reports,
-outcomes and sender resolved, including under duplicate nicknames and when a
-player quits mid-match.
+Games built on Sudden Strike 1 differ:
 
-An unsupported build sends **nothing at all** rather than something wrong. A
-supported build whose addresses no longer match is caught by a signature check and
-reports the match **without outcomes** — every row `"unknown"` — rather than
-patching the wrong bytes. That is the usual cause of an all-`unknown` report.
-
-**A release build produces no local log.** There is no client-side file to
-distinguish "the URL is wrong" from "no matches were played"; that has to be
-answered from the server side, by whether reports arrive at all. If field
-diagnostics are wanted, say so and they can be added deliberately.
+- `destroyed` and `lost` count only infantry, tanks, artillery, vehicles and
+  planes. `antiAirs`, `huges` and `miscs` are always `0`.
+- The game keeps no team in its results. `team` comes from the lobby snapshot,
+  the same per-client source as `country`, so it is `-1` when the snapshot was
+  missed, can differ between clients (7) and is matched by nickname (6).
+- `country` is `0..3`. With no lobby snapshot it falls back to the nation the game
+  keeps in its results, so AI rows carry one too (3).

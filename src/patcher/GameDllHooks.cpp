@@ -1,234 +1,13 @@
 #include "pch.h"
 #include "GameDllHooks.h"
-#include "renderer.h"
 #include "UiFilter.h"
-#include "types.h"
-#include "ZoomIndicator.h"
-#include "WorldIsolationTraits.h"
 #include "GameIni.h"
-#include "DllVersionDetector.h"
+#include "PlayerColours.h"
+#include "LiveZoom.h"
+#include "types.h"
 
 #include <bit>
-
-namespace
-{
-    std::array<std::array<uintptr_t, 4>, kMaxIsolationUi> g_isolationUiTables{};
-    std::array<std::array<uintptr_t, 6>, kMaxIsolationDecor> g_isolationDecorTables{};
-    void** g_isolationDecorHead = nullptr;
-    uintptr_t* g_isolationCursorDraw = nullptr;
-    uintptr_t g_isolationFog = 0;
-    uintptr_t g_isolationFirst = 0;
-    uintptr_t g_isolationNext = 0;
-
-    template<size_t N, size_t M>
-    bool KnownIsolationTable(const void* table, const std::array<std::array<uintptr_t, N>, M>& known,
-                             const std::array<size_t, N - 1>& slots)
-    {
-        for (const auto& entry : known)
-            if (entry[0] && entry[0] == reinterpret_cast<uintptr_t>(table))
-            {
-                const auto* functions = static_cast<const uintptr_t*>(table);
-                for (size_t i = 0; i < slots.size(); ++i)
-                    if (functions[slots[i]] != entry[i + 1])
-                        return false;
-                return true;
-            }
-        return false;
-    }
-
-    bool KnownIsolationCursor()
-    {
-        if (!g_isolationCursorDraw)
-            return false;
-        const uintptr_t draw = *g_isolationCursorDraw;
-        const uintptr_t known[] = {
-            0,
-            reinterpret_cast<uintptr_t>(&drawMainSurfacePaletteSpriteStencil),
-            reinterpret_cast<uintptr_t>(&drawMainSurfacePaletteSpriteCompact),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceVanishingPaletteSprite),
-            reinterpret_cast<uintptr_t>(&drawMainSurfacePaletteSprite),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceSprite),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceAnimationSprite),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceAnimationSpriteStencil),
-            reinterpret_cast<uintptr_t>(&drawMainSurfacePaletteSpriteFrontStencil),
-            reinterpret_cast<uintptr_t>(&drawMainSurfacePaletteSpriteBackStencil),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceShadowSprite),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceAdjustedSprite),
-            reinterpret_cast<uintptr_t>(&drawMainSurfaceActualSprite)
-        };
-        return std::find(std::begin(known), std::end(known), draw) != std::end(known);
-    }
-
-    // The battlefield and the strategic map use the real screen.
-    bool isScalableUiTag(int tag)
-    {
-        return tag != 'FILD' && tag != 'TMAP' && tag != UIFilter::getCustomTag();
-    }
-
-    // The game draws its cursor on the surface after the frame and presents asynchronously (the
-    // ddraw wrapper's thread). Redrawing the UI under the cursor on every frame erases it for a
-    // moment, which shows as a blinking cursor, so the pixels under it are written only when they
-    // change. What the last frame wrote:
-    struct LastBlit
-    {
-        int x = 0, y = 0, width = 0, height = 0;
-        uint64_t frame = 0;
-        std::vector<Pixel> pixels;
-    };
-    std::unordered_map<const void*, LastBlit> g_lastBlits;
-    uint64_t g_uiFrame = 0;
-    bool g_cursorDisturbed = false;  // this frame wrote over the cursor
-    // The scaled decorations on the screen (key elsewhere): this frame's, last frame's, and their boxes.
-    std::vector<Pixel> g_decorLast, g_decorNow;
-    std::vector<U8> g_decorFade;  // with g_decorNow: a fading pixel's vanish level (0..31), 0 if opaque
-    bool g_decorLastValid = false;
-    Zoom::Rect g_decorBox, g_decorLastBox;
-    // Under the strategic map: the scaled decorations above it (key elsewhere), which the map
-    // carries in its own buffer (drawUiElement), and their box.
-    std::vector<Pixel> g_coverDecor;
-    Zoom::Rect g_coverDecorBox;
-
-    struct CursorRect
-    {
-        int left = 0, top = 0, right = 0, bottom = 0;
-        bool valid = false;
-        bool hits(int x, int y) const { return valid && x >= left && x < right && y >= top && y < bottom; }
-        bool overlaps(const CursorRect& o) const
-        {
-            return valid && o.valid && left < o.right && o.left < right && top < o.bottom && o.top < bottom;
-        }
-    };
-
-    // Where scaled UI pixels are written again this frame, under the cursor too (whole 16 x 8
-    // tiles): the screen after a zoom or a UI list change, the tiles of gone decoration pixels.
-    CursorRect g_uiRepaint;
-
-    // Whether this frame's present loop copied the world under the cursor: the scaled
-    // decorations are written there again, as in g_uiRepaint.
-    bool g_worldUnderCursor = false;
-
-    // Where the cursor is on the surface now (the game's save-under rectangle).
-    CursorRect cursorRectOf(const int* x, const int* y, const int* width, const int* height)
-    {
-        CursorRect c;
-        c.valid = Zoom::GetState().cursorSaveRect(Screen::width_, Screen::height_, x, y, width, height,
-            c.left, c.top, c.right, c.bottom);
-        return c;
-    }
-
-    // Bilinear taps of a scaled image: screen pixels [first, first + count) along one axis,
-    // from the image of `inSize` pixels that starts at logical pixel `origin` of the logical
-    // axis (`logical` pixels on `real`). The centre of a screen pixel is at (o + .5) * logical / real.
-    struct Tap
-    {
-        int i0, i1, weight;  // the second tap's weight, 0..256
-    };
-
-    void buildTaps(std::vector<Tap>& taps, int first, int count, int real, int logical, int origin, int inSize)
-    {
-        taps.resize(count);
-        for (int n = 0; n < count; ++n)
-        {
-            float u = (first + n + 0.5f) * logical / real - 0.5f - origin;
-            u = std::clamp(u, 0.0f, static_cast<float>(inSize - 1));
-            const int i0 = static_cast<int>(u);
-            taps[n] = { i0, std::min(i0 + 1, inSize - 1), static_cast<int>((u - i0) * 256 + 0.5f) };
-        }
-    }
-
-    // Four RGB565 pixels with the weights of their taps (each 0..256). A pixel equal to
-    // `key` does not count; the result is false when less than half the weight is left.
-    bool blendPixels(const Pixel (&p)[4], int wx, int wy, bool keyed, Pixel key, Pixel& out)
-    {
-        const int w[4] = { (256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy };
-        int sum = 0, r = 0, g = 0, b = 0;
-        for (int i = 0; i < 4; ++i)
-        {
-            if (keyed && p[i] == key)
-                continue;
-            sum += w[i];
-            r += w[i] * (p[i] >> 11);
-            g += w[i] * ((p[i] >> 5) & 63);
-            b += w[i] * (p[i] & 31);
-        }
-        if (sum == 0 || (keyed && sum < 32768))
-            return false;
-        out = static_cast<Pixel>((((r + sum / 2) / sum) << 11) | (((g + sum / 2) / sum) << 5) | ((b + sum / 2) / sum));
-        return true;
-    }
-
-    // Alt alone, or AltGr (right Alt, which Windows reports with Ctrl).
-    bool altOnly()
-    {
-        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        const bool rightAlt = (GetKeyState(VK_RMENU) & 0x8000) != 0;
-        return alt && !shift && (!ctrl || rightAlt);
-    }
-
-    Zoom::Rect UnionRect(const Zoom::Rect& a, const Zoom::Rect& b)
-    {
-        if (a.width <= 0 || a.height <= 0)
-            return b;
-        if (b.width <= 0 || b.height <= 0)
-            return a;
-
-        const int left = std::min(a.x, b.x);
-        const int top = std::min(a.y, b.y);
-        const int right = std::max(a.x + a.width, b.x + b.width);
-        const int bottom = std::max(a.y + a.height, b.y + b.height);
-        return { left, top, right - left, bottom - top };
-    }
-
-}
-
-bool GameDllHooks::KnownIsolationDecor(const UIRenderElement* element)
-{
-    return KnownIsolationTable(element->vtable, g_isolationDecorTables, {1, 2, 6, 7, 8});
-}
-
-bool GameDllHooks::KnownIsolationUi(const UiElementBase* element)
-{
-    if (!g_isolationDecorHead ||
-        !KnownIsolationTable(element->vtable, g_isolationUiTables, {9, 11, 12}))
-        return false;
-    for (auto* decor = static_cast<UIRenderElement*>(*g_isolationDecorHead); decor; decor = decor->prev)
-        if (!KnownIsolationDecor(decor))
-            return false;
-    return true;
-}
-
-
-void GameDllHooks::configureWorldIsolation(GameVersion version)
-{
-    g_isolationUiTables = {};
-    g_isolationDecorTables = {};
-    g_isolationDecorHead = nullptr;
-    g_isolationCursorDraw = nullptr;
-    g_isolationFog = g_isolationFirst = g_isolationNext = 0;
-
-    const WorldIsolationAddresses* addresses = TryGetWorldIsolationAddresses(version);
-    if (!addresses || !globals_)
-        return;
-
-    g_isolationUiTables = addresses->ui;
-    g_isolationDecorTables = addresses->decor;
-    for (auto& entry : g_isolationUiTables)
-        if (entry[0])
-            for (auto& address : entry)
-                address = reinterpret_cast<uintptr_t>(globals_->getPtr<void>(address));
-    for (auto& entry : g_isolationDecorTables)
-        if (entry[0])
-            for (auto& address : entry)
-                address = reinterpret_cast<uintptr_t>(globals_->getPtr<void>(address));
-
-    g_isolationDecorHead = globals_->getPtr<void*>(addresses->decorHead);
-    g_isolationCursorDraw = globals_->getPtr<uintptr_t>(addresses->cursorDraw);
-    g_isolationFog = reinterpret_cast<uintptr_t>(globals_->getPtr<void>(addresses->fnBlendMainWithWarFog));
-    g_isolationFirst = reinterpret_cast<uintptr_t>(globals_->getPtr<void>(addresses->fnGetFirstDecorUi));
-    g_isolationNext = reinterpret_cast<uintptr_t>(globals_->getPtr<void>(addresses->fnGetNextDecorUi));
-}
+#include <tuple>
 
 int __declspec(noinline) __fastcall GameDllHooks::sub_1001D240(GameData5* self, void* /*dummy*/, int** a2)
 {
@@ -1092,6 +871,7 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170()
     *dword_10295C58 = 2;
 
     int16_t* currentWord = word_10296C63;
+    constexpr size_t kBlockSize = 146;
     for (int i = 0; i < count; ++i, currentWord = currentWord + 73)
     {
         unsigned char flags = *((unsigned char*)currentWord - 3);
@@ -1179,7 +959,7 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170()
                 }
                 else if (v5 == 2)
                 {
-                    char* src = *(char**)byte_10296CEE;
+                    char* src = *(char**)(byte_10296CEE + i * kBlockSize);
                     if (src)
                     {
                         for (int k = 0; k < 16; ++k)
@@ -1208,7 +988,6 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170()
     memset(byte_102996E0, 0xFF, 0x680);
     byte_102996E0[1664] = -1;
 
-    constexpr size_t kBlockSize = 146;
     for (int i = 0; i < count; ++i)
     {
         char* block = byte_10296CEE + i * kBlockSize;
@@ -1261,6 +1040,7 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_de()
     *dword_10295C58 = 2;
 
     int16_t* currentWord = word_10296C63;
+    constexpr size_t kBlockSize = 146;
     for (int i = 0; i < count; ++i, currentWord = currentWord + 73)
     {
         unsigned char flags = *((unsigned char*)currentWord - 3);
@@ -1348,7 +1128,7 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_de()
                 }
                 else if (v5 == 2)
                 {
-                    char* src = *(char**)byte_10296CEE;
+                    char* src = *(char**)(byte_10296CEE + i * kBlockSize);
                     if (src)
                     {
                         for (int k = 0; k < 16; ++k)
@@ -1377,7 +1157,6 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_de()
     memset(byte_102996E0, 0xFF, 0x680);
     byte_102996E0[1664] = -1;
 
-    constexpr size_t kBlockSize = 146;
     for (int i = 0; i < count; ++i)
     {
         char* block = byte_10296CEE + i * kBlockSize;
@@ -1430,6 +1209,7 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_fr()
     *dword_10295C58 = 2;
 
     int16_t* currentWord = word_10296C63;
+    constexpr size_t kBlockSize = 146;
     for (int i = 0; i < count; ++i, currentWord = currentWord + 73)
     {
         unsigned char flags = *((unsigned char*)currentWord - 3);
@@ -1517,7 +1297,7 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_fr()
                 }
                 else if (v5 == 2)
                 {
-                    char* src = *(char**)byte_10296CEE;
+                    char* src = *(char**)(byte_10296CEE + i * kBlockSize);
                     if (src)
                     {
                         for (int k = 0; k < 16; ++k)
@@ -1546,7 +1326,6 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_fr()
     memset(byte_102996E0, 0xFF, 0x680);
     byte_102996E0[1664] = -1;
 
-    constexpr size_t kBlockSize = 146;
     for (int i = 0; i < count; ++i)
     {
         char* block = byte_10296CEE + i * kBlockSize;
@@ -1565,458 +1344,28 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1005C170_fr()
 }
 
 
-void GameDllHooks::prepareUiElements(UiElementBase* ui)
-{
-    // Zooming and edge panning resize the minimap/strategic-map viewport rectangles
-    // without scrolling the camera, and the game repaints those only from the
-    // camera-scroll notification it sends to every panel (0x97EA0 -> fn12). Replay
-    // that notification with a null delta, before the panels repaint below. It also
-    // reopens each panel area for the world blit, so close them all again afterwards, like
-    // the pass that runs just ahead of this one. Not one by one: the list runs top first, and
-    // a scaled panel reopens its logical rect but closes its scaled one, so under the
-    // strategic map, closed already, the world showed in the panels' logical shape.
-    if (Zoom::GetState().takeViewportChange())
-    {
-        for (UiElementBase* element = ui; element; element = element->prev)
-            element->vtable->fn12(element, 0, 0);
-        for (UiElementBase* element = ui; element; element = element->prev)
-            element->vtable->calculateClosedArea(element);
-    }
-
-    bool isolated = false;
-    for (; ui; ui = ui->prev)
-    {
-        const bool isolate = !ui->uiEventArea || ui->uiEventArea->tag != 'FILD';
-        if (isolate && !isolated)
-        {
-            Zoom::GetState().beginWorldIsolation(
-                g_rendererState.surfaces.main,
-                g_rendererState.surfaces.back,
-                static_cast<size_t>(Screen::width_) * (Screen::height_ + 1),
-                g_isolationDecorHead ? Screen::width_ : 0);
-        }
-        else if (!isolate && isolated)
-        {
-            Zoom::GetState().finishWorldIsolation(
-                g_rendererState.surfaces.main,
-                g_rendererState.surfaces.back);
-        }
-        isolated = isolate;
-        if (isolate && Zoom::GetState().trackingWorldWrites() && !KnownIsolationUi(ui))
-            Zoom::GetState().captureWholeWorld();
-        // An element composes the decorations above it into its own buffer, at their logical
-        // place. The strategic map is not scaled, so it gets them scaled from
-        // composeScaledDecor instead: hide the list while it composes.
-        void* const decorHead = g_isolationDecorHead ? *g_isolationDecorHead : nullptr;
-        const bool hideDecor = decorHead && UIScale::Active() && isScreenCover(ui, Screen::width_, Screen::height_);
-        if (hideDecor)
-            *g_isolationDecorHead = nullptr;
-        ui->vtable->fn_A1000(ui);
-        if (hideDecor)
-            *g_isolationDecorHead = decorHead;
-    }
-    if (isolated)
-        Zoom::GetState().finishWorldIsolation(
-            g_rendererState.surfaces.main,
-            g_rendererState.surfaces.back);
-}
-
-namespace
-{
-    // The game reaches the callbacks that read its mouse globals from inside one
-    // another, so only the outermost override may move those coordinates into the
-    // zoomed world. A nested one maps an already-mapped coordinate and crops it a
-    // second time, which lands the click, the hover or a keyboard command that
-    // reads the mouse away from where the player pointed - near the centre of the
-    // viewport the second crop moves it barely at all, which is why it only shows
-    // up occasionally and towards the screen edges. All of these run on the thread
-    // that owns the window and the renderer, so a plain counter is enough.
-    int g_mouseMapDepth = 0;
-
-    struct MouseMapGuard
-    {
-        bool outermost;
-        MouseMapGuard() : outermost(g_mouseMapDepth++ == 0) {}
-        ~MouseMapGuard() { --g_mouseMapDepth; }
-    };
-}
-
-void GameDllHooks::withBattlefieldMouseCoordinates(
-    int* mouseX,
-    int* mouseY,
-    UiEventArea* areas,
-    void(__cdecl* fn)())
-{
-    const MouseMapGuard guard;
-    const int physicalX = *mouseX;
-    const int physicalY = *mouseY;
-    const bool map = guard.outermost &&
-        (battlefieldAt(areas, physicalX, physicalY) != nullptr ||
-            Zoom::GetState().battlefieldDragging());
-    const int mappedX = map ? Zoom::GetState().mapX(physicalX) : physicalX;
-    const int mappedY = map ? Zoom::GetState().mapY(physicalY) : physicalY;
-    if (map)
-    {
-        *mouseX = mappedX;
-        *mouseY = mappedY;
-    }
-
-    fn();
-
-    if (map && *mouseX == mappedX && *mouseY == mappedY)
-    {
-        *mouseX = physicalX;
-        *mouseY = physicalY;
-    }
-}
-
-void GameDllHooks::updateBattlefieldHover(
-    int* mouseX,
-    int* mouseY,
-    UiEventArea* areas,
-    int active,
-    void(__cdecl* fn)(int))
-{
-    const MouseMapGuard guard;
-    const int physicalX = *mouseX;
-    const int physicalY = *mouseY;
-    const bool map = guard.outermost &&
-        (battlefieldAt(areas, physicalX, physicalY) != nullptr ||
-            Zoom::GetState().battlefieldDragging());
-    const int mappedX = map ? Zoom::GetState().mapX(physicalX) : physicalX;
-    const int mappedY = map ? Zoom::GetState().mapY(physicalY) : physicalY;
-    if (map)
-    {
-        *mouseX = mappedX;
-        *mouseY = mappedY;
-    }
-
-    fn(active);
-
-    if (map && *mouseX == mappedX && *mouseY == mappedY)
-    {
-        *mouseX = physicalX;
-        *mouseY = physicalY;
-    }
-}
-
-void GameDllHooks::calculateCursorTypeAtZoom(
-    int x,
-    int y,
-    int* result,
-    UiEventArea* areas,
-    void(__cdecl* fn)(int, int, int*))
-{
-    const MouseMapGuard guard;
-    if (guard.outermost && battlefieldAt(areas, x, y))
-    {
-        x = Zoom::GetState().mapX(x);
-        y = Zoom::GetState().mapY(y);
-    }
-    fn(x, y, result);
-}
-
-bool GameDllHooks::prepareZoomPresentation(const DrawDecorUiElementData& data)
-{
-    Zoom::State& zoom = Zoom::GetState();
-    const Zoom::Transform transform = zoom.transform();
-    const uint32_t indicatorTick = GetTickCount();
-    const bool showIndicator = !zoom.engineIndicator() && GetUIFilter().isEnabled() && zoom.indicatorVisible(indicatorTick);
-    const int width = data.surfaceWidth;
-    const int height = data.surfaceHeight;
-
-    if (zoom.mode() == Zoom::Mode::Off ||
-        (!zoom.indicatorPending() && !zoom.zoomed() &&
-            zoom.presentedFineScale() == Zoom::kMinFineScale) ||
-        !g_moduleState || !g_moduleState->surface.renderer ||
-        width != Screen::width_ || height != Screen::height_ ||
-        (width & 15) != 0 || (height & 7) != 0 ||
-        transform.destination.width <= 0 || transform.destination.height <= 0 ||
-        transform.destination.x < 0 || transform.destination.y < 0 ||
-        transform.destination.x + transform.destination.width > width ||
-        transform.destination.y + transform.destination.height > height ||
-        screenCoveredByUi(data.uiElement, width, height))
-    {
-        return false;
-    }
-
-    const size_t pixels = static_cast<size_t>(width) * height;
-    if (!zoom.ensureBuffers(pixels, width))
-        return false;
-
-    const LONGLONG stats = frameStatsStart();
-    Pixel* const world = zoom.worldBuffer();
-
-    void* const renderer = g_moduleState->surface.renderer;
-    const uint32_t pitch = g_moduleState->pitch;
-    g_moduleState->surface.renderer = world;
-    g_moduleState->pitch = width * sizeof(Pixel);
-    const bool wasSuppressed = g_surfaceRepairSuppressed;
-    g_surfaceRepairSuppressed = true;
-    // Only the source of the transform reaches the screen. The fog works in 16x8 blocks, so
-    // widen the rect to them (the surface size is a multiple of both, checked above).
-    const int copyLeft = transform.source.x & ~15;
-    const int copyTop = transform.source.y & ~7;
-    const int copyRight = std::min(width, (transform.source.x + transform.source.width + 15) & ~15);
-    const int copyBottom = std::min(height, (transform.source.y + transform.source.height + 7) & ~7);
-    copyMainSurfaceToRendererWithWarFog(copyLeft, copyTop, copyRight - 1, copyBottom - 1);
-    g_surfaceRepairSuppressed = wasSuppressed;
-    g_moduleState->surface.renderer = renderer;
-    g_moduleState->pitch = pitch;
-
-    zoom.beginPresentation(
-        g_moduleState->surface.renderer,
-        g_moduleState->pitch,
-        width,
-        height);
-
-    scaleWorldToPresentation(
-        world,
-        width,
-        static_cast<Pixel*>(g_moduleState->surface.renderer),
-        static_cast<int>(g_moduleState->pitch / sizeof(Pixel)),
-        transform,
-        zoom.rowScratch());
-
-    if (showIndicator)
-        Zoom::DrawIndicator16(
-            zoom.indicatorShape(),
-            static_cast<Pixel*>(g_moduleState->surface.renderer),
-            g_moduleState->pitch / sizeof(Pixel),
-            width,
-            height,
-            zoom.animatedScale(),
-            zoom.indicatorAnchor() == Zoom::IndicatorAnchor::Right,
-            zoom.indicatorOpacity(indicatorTick),
-            zoom.indicatorScaleQuarters());
-
-    // A panel keeps its whole image in its own sprite buffer - that is what the
-    // incremental path blits its dirty tiles from - so repaint it from there.
-    // Reading the presented frame back instead picks up whatever the game last left
-    // on screen, and what it leaves there is its cursor: the save-under erase runs
-    // at a moment this hook never sees, so any cursor still on screen at snapshot
-    // time lands inside a panel that only ever repaints where it is marked dirty -
-    // and is then read back again on every frame after that, which is what pins a
-    // stray block of cursor over the panel's hovered-name zone for good.
-    //
-    // An element with no sprites of its own - the in-game menu's click targets, say
-    // - has nothing to repaint from. The decoration behind it is redrawn in full
-    // every frame, so let the world stand here and let that repaint over it.
-    UiElementBase* lowest = data.uiElement;
-    while (lowest && lowest->prev)
-        lowest = lowest->prev;
-
-    for (UiElementBase* ui = lowest; ui; ui = ui->next)
-    {
-        if (GetUIFilter().shouldIgnore(ui->type) ||
-            (ui->uiEventArea && ui->uiEventArea->tag == 'FILD') ||
-            !ui->sprites || ui->stride < ui->rightX - ui->leftX + 1)
-            continue;
-        if (uiScaled(ui))
-        {
-            blitScaledUiElement(ui);
-            continue;
-        }
-
-        const int left = std::max(0, ui->leftX);
-        const int top = std::max(0, ui->topY);
-        const int right = std::min(width, ui->rightX + 1);
-        const int bottom = std::min(height, ui->bottomY + 1);
-        if (right > left && bottom > top)
-            copyToRendererSurfaceRect(
-                left - ui->leftX, top - ui->topY,
-                right - left, bottom - top,
-                left, top,
-                ui->stride, ui->sprites);
-    }
-
-    frameStatsAdd(FRAME_STATS_ZOOM, stats);
-    return true;
-}
-
-// The strategic map is a UI element that covers the screen and owns every pixel of
-// it, and it repaints only where the game marks it dirty. So everything the panels
-// beneath it compose lands on top of it and stays there: the world from a rect we
-// reopen for a redraw, their own pixels carried over from the previous frame. None
-// of it is meant to be visible while the map is up. Test the geometry rather than
-// the element - the map paints through dstBuf, not sprites.
-// The battlefield element covers the screen too, but it is the world itself.
-bool GameDllHooks::screenCoveredByUi(UiElementBase* ui, int width, int height)
-{
-    for (; ui; ui = ui->prev)
-    {
-        const UIScale::Rect r = scaledUiRect(ui);
-        if ((!ui->uiEventArea || ui->uiEventArea->tag != 'FILD') &&
-            r.x <= 0 && r.y <= 0 && r.x + r.width >= width && r.y + r.height >= height)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-// The topmost unscaled element that covers the screen: the strategic map. The game shows
-// nothing under it (it owns every tile), so the scaled elements under it stay off, whatever
-// path the frame takes (live, the game skips this hook on many frames; paused, it calls it on
-// every frame). The decorations above it go into its own buffer, scaled (putOverCover).
-GameDllHooks::UiElementBase* GameDllHooks::realScreenCover(UiElementBase* ui, int width, int height)
-{
-    for (; ui; ui = ui->prev)
-        if (isScreenCover(ui, width, height))
-            return ui;
-    return nullptr;
-}
-
-bool GameDllHooks::isScreenCover(const UiElementBase* ui, int width, int height)
-{
-    return !uiScaled(ui) && (!ui->uiEventArea || ui->uiEventArea->tag != 'FILD') &&
-        ui->leftX <= 0 && ui->topY <= 0 && ui->rightX >= width - 1 && ui->bottomY >= height - 1;
-}
-
-// What is scaled above the strategic map, into its buffer where it is about to blit (screen
-// pixels, inclusive): the scaled elements over it (as last blitted), then the scaled
-// decorations. Its blit then puts them back on the screen, cursor handled, whenever it repaints
-// a tile that is not wholly under a scaled element (those it leaves alone, see drawUiElement).
-void GameDllHooks::putOverCover(UiElementBase* cover, int left, int top, int right, int bottom)
-{
-    constexpr Pixel kKey = 0xF81F;
-    const auto put = [&](const Zoom::Rect& box, const Pixel* pixels, int stride, bool keyed)
-    {
-        const int x0 = std::max({ left, box.x, cover->leftX }), x1 = std::min({ right + 1, box.x + box.width, cover->rightX + 1 });
-        const int y0 = std::max({ top, box.y, cover->topY }), y1 = std::min({ bottom + 1, box.y + box.height, cover->bottomY + 1 });
-        for (int y = y0; y < y1; ++y)
-        {
-            const Pixel* const from = pixels + static_cast<size_t>(y - box.y) * stride - box.x;
-            Pixel* const to = cover->sprites + static_cast<size_t>(y - cover->topY) * cover->stride - cover->leftX;
-            for (int x = x0; x < x1; ++x)
-                if (!keyed || from[x] != kKey)
-                    to[x] = from[x];
-        }
-    };
-
-    for (const UiElementBase* ui = cover->next; ui; ui = ui->next)
-    {
-        const auto it = g_lastBlits.find(ui);
-        if (it != g_lastBlits.end() && uiScaled(ui))
-        {
-            const LastBlit& last = it->second;
-            put({ last.x, last.y, last.width, last.height }, last.pixels.data(), last.width, false);
-        }
-    }
-    // ponytail: a fading chat line stays whole over the map until it goes (g_decorFade is not
-    // carried here); blend with to[x] by its level if that shows.
-    if (g_coverDecorBox.width > 0 && g_coverDecor.size() == static_cast<size_t>(Screen::width_) * Screen::height_)
-        put(g_coverDecorBox, g_coverDecor.data() + static_cast<size_t>(g_coverDecorBox.y) * Screen::width_ + g_coverDecorBox.x,
-            Screen::width_, true);
-}
-
 void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
 {
-    const uint32_t tick = GetTickCount();
-    // HS2Engine (and its CustomGameDLL release) keeps the camera still while the strategic map
-    // covers the screen; the crop does not pan under it either, as at 1x. Any other game dll,
-    // as upstream.
-    static const bool hs2Engine = hs2EngineGame();
-    Zoom::GetState().updatePan(data.cameraX, data.cameraY, tick,
-        !(hs2Engine && realScreenCover(data.uiElement, data.surfaceWidth, data.surfaceHeight)));
-    UiElementBase* const cover = UIScale::Active()
-        ? realScreenCover(data.uiElement, data.surfaceWidth, data.surfaceHeight) : nullptr;
-    const bool uiListChanged = invalidateOnUiListChange(data, cover);
-    Zoom::Rect decorGone;
-    const bool decorChanged = composeScaledDecor(data, cover, decorGone);  // marks the world under gone pixels
-    const bool zoomed = prepareZoomPresentation(data);
-    g_uiRepaint = {};
-    g_worldUnderCursor = false;
-    if (zoomed || uiListChanged)
-        g_uiRepaint = { 0, 0, data.surfaceWidth, data.surfaceHeight, true };
-    else if (decorChanged)
-        g_uiRepaint = { decorGone.x, decorGone.y, decorGone.x + decorGone.width, decorGone.y + decorGone.height, true };
+    // Zoomed, LiveZoom draws the decor on the screen at its size, not into the map picture.
+    const bool zoomed = LiveZoom::IsActive();
 
-    // The locked surface is on screen while the frame is made: the world, each scaled element
-    // whole, then the decorations would show one after another (a confirm box blinks off, the
-    // never-painted buffer of a covered panel flashes). Make the frame off screen, as the zoom
-    // does; unlockDxSurface copies it once.
-    if (!zoomed && UIScale::Active() && g_moduleState && g_moduleState->surface.renderer &&
-        data.surfaceWidth == Screen::width_ && data.surfaceHeight == Screen::height_ &&
-        Zoom::GetState().ensureBuffers(static_cast<size_t>(Screen::width_) * Screen::height_, Screen::width_))
-        Zoom::GetState().beginPresentation(g_moduleState->surface.renderer, g_moduleState->pitch,
-            Screen::width_, Screen::height_);
-
-    if (zoomed)
-    {
-        Zoom::GetState().markPresented();
-        Zoom::GetState().finishIndicatorFrame(GetTickCount());
-        if (data.cursorRedrawFlag)
-            *data.cursorRedrawFlag = 1;
-
-        sub_10055E00(
-            data.closedAreaGameDataArray,
-            nullptr,
-            8,
-            0,
-            0,
-            data.surfaceWidth - 1,
-            data.surfaceHeight - 1);
-    }
-
-    // Snapshot decorations only, after terrain/camera/world updates. At 1x
-    // keep their pixels until the native copy, then restore the clean source.
-    const bool preserveWorld = !zoomed && Zoom::GetState().mode() != Zoom::Mode::Off;
-    if (preserveWorld)
-    {
-        Zoom::GetState().beginWorldIsolation(
-            g_rendererState.surfaces.main,
-            g_rendererState.surfaces.back,
-            static_cast<size_t>(Screen::width_) * (Screen::height_ + 1),
-            g_isolationFog == reinterpret_cast<uintptr_t>(data.blendMainWithWarFog) &&
-            g_isolationFirst == reinterpret_cast<uintptr_t>(data.getFirstDecorUi) &&
-            g_isolationNext == reinterpret_cast<uintptr_t>(data.getNextDecorUi) &&
-            KnownIsolationCursor() ? Screen::width_ : 0);
-    }
-
-    UiElementBase presentation{};
-    if (zoomed)
-    {
-        presentation.sprites = Zoom::GetState().presentationBuffer();
-        presentation.stride = data.surfaceWidth;
-        presentation.rightX = presentation.clipRight = data.surfaceWidth - 1;
-        presentation.bottomY = presentation.clipBottom = data.surfaceHeight - 1;
-    }
-
-    for (UIRenderElement* uiObj = data.uiRenderElem; uiObj; uiObj = uiObj->prev)
+    for (UIRenderElement* uiObj = zoomed ? nullptr : data.uiRenderElem; uiObj; uiObj = uiObj->prev)
     {
         if (GetUIFilter().shouldIgnoreDecor(uiObj->type))
             continue;
-        if (UIScale::Active())
-            continue;  // drawn scaled by drawScaledDecor
-        if (zoomed)
-        {
-            // The +0x20 callback draws the decoration into a UI buffer,
-            // including formatted chat. +0x04 fogs/writes the world instead.
-            using Fn = void(__thiscall*)(UIRenderElement*, UiElementBase*);
-            reinterpret_cast<Fn>(uiObj->vtable[8])(uiObj, &presentation);
-        }
-        else
-        {
-            using Fn = void(__thiscall*)(UIRenderElement*);
-            if (Zoom::GetState().trackingWorldWrites() && !KnownIsolationDecor(uiObj))
-                Zoom::GetState().captureWholeWorld();
-            reinterpret_cast<Fn>(uiObj->vtable[1])(uiObj);
-        }
+        using Fn = void(__thiscall*)(UIRenderElement*);
+        Fn fn = reinterpret_cast<Fn>(uiObj->vtable[1]);
+        fn(uiObj);
     }
-
-    if (zoomed && UIScale::Active())
-        drawScaledDecor(data);
 
     auto sub_1006AEA0 = data.blendMainWithWarFog;
     auto sub_100564F0 = data.getFirstDecorUi;
     auto sub_10056530 = data.getNextDecorUi;
 
+    // The map under the cursor into what it keeps, in screen coordinates. Zoomed, the cursor
+    // keeps the frame as drawn instead.
     if (!zoomed)
-    {
         sub_1006AEA0();
-    }
 
 
     GameData2 gd{};
@@ -2045,40 +1394,26 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
     auto cad_2A90 = *reinterpret_cast<void(__cdecl**)(int, int, int, int)>(data.cadPtr + off2);
 
     int* div16Ptr = data.closedAreaGameDataArray;
-    const LONGLONG presentStats = frameStatsStart();
-    const CursorRect cursorNow = cursorRectOf(
-        data.cursorSavedX, data.cursorSavedY, data.cursorSavedWidth, data.cursorSavedHeight);
+    const bool redirected = LiveZoom::BeginWorld();
+    bool copied = false;
     if (sub_100564F0(div16Ptr, &gd))
     {
+        copied = true;
         do
         {
-            if (!zoomed)
-            {
-                g_worldUnderCursor = g_worldUnderCursor ||
-                    cursorNow.overlaps({ gd.alignX, gd.alignY, gd.allowX + 1, gd.allowY + 1, true });
-                if (gd.cellMask == 16)
-                    cad_2B90(gd.alignX, gd.alignY, gd.allowX, gd.allowY);
-                else
-                    cad_2A90(gd.alignX, gd.alignY, gd.allowX - gd.alignX + 1, gd.allowY - gd.alignY + 1);
-            }
+            if (gd.cellMask == 16)
+                cad_2B90(gd.alignX, gd.alignY, gd.allowX, gd.allowY);
+            else
+                cad_2A90(gd.alignX, gd.alignY, gd.allowX - gd.alignX + 1, gd.allowY - gd.alignY + 1);
+
+            if (redirected)
+                LiveZoom::NoteCopy(gd.alignX, gd.alignY, gd.allowX, gd.allowY);
         } while (sub_10056530(div16Ptr, &gd));
     }
-    frameStatsAdd(FRAME_STATS_PRESENT, presentStats);
 
-    // The present loop copies the world over every tile the UI does not close, partial
-    // ones included, so the scaled elements go on last. (Zoomed, prepareZoomPresentation draws them.)
-    if (!zoomed && UIScale::Active())
-        drawScaledUiElements(data, cover);
-
-    if (preserveWorld)
-    {
-        Zoom::GetState().finishWorldIsolation(
-            g_rendererState.surfaces.main,
-            g_rendererState.surfaces.back);
-    }
-
-    const int x1 = std::min((data.surfaceWidth - 1) >> 4, *div16Ptr - 1);
-    const int y1 = std::min((data.surfaceHeight - 1) >> 3, * (div16Ptr + 1) - 1);
+    // Zoomed out, the map grid covers the buffers, larger than the screen.
+    const int x1 = std::min((std::max(data.surfaceWidth, Ring::width_) - 1) >> 4, *div16Ptr - 1);
+    const int y1 = std::min((std::max(data.surfaceHeight, Ring::height_) - 1) >> 3, * (div16Ptr + 1) - 1);
 
     for (int row = 0; row <= y1; ++row)
     {
@@ -2091,17 +1426,8 @@ void GameDllHooks::drawDecorUiElements(const DrawDecorUiElementData& data)
         }
     }
 
-    if (zoomed)
-    {
-        Zoom::GetState().refreshCursorSave(
-            data.surfaceWidth,
-            data.surfaceHeight,
-            data.cursorSavedX,
-            data.cursorSavedY,
-            data.cursorSavedWidth,
-            data.cursorSavedHeight,
-            data.cursorSavedPixels);
-    }
+    if (redirected)
+        LiveZoom::EndWorld(copied);
 }
 
 
@@ -3097,6 +2423,82 @@ void __declspec(noinline) __stdcall  GameDllHooks::sub_1006F120_rw()
     drawFogOnWorld_v2(data);
 }
 
+// Draw-list record: +0 next (S16), +2 x, +4 y, +6 sort key, +8 owner, +C sprite, +10 palette.
+// Returns the node in the draw list starting at `index` equal to `record` by the keys the game compares, or -1.
+static int findDrawListRecord(const uint8_t* const nodes, int index, const uint8_t* const record)
+{
+    constexpr int kNodeCount = 8192;
+
+    const auto key = [](const uint8_t* r) {
+        return std::tuple{ *reinterpret_cast<const int16_t*>(r + 6), *reinterpret_cast<const int16_t*>(r + 4),
+                           *reinterpret_cast<const int16_t*>(r + 2), *reinterpret_cast<const uint32_t*>(r + 0x0C) };
+    };
+    const auto wanted = key(record);
+
+    for (int guard = 0; index >= 0 && index < kNodeCount && guard < kNodeCount; ++guard)
+    {
+        const uint8_t* const node = nodes + index * 20;
+        const auto found = key(node);
+        if (found == wanted)
+            return index;
+        if (found > wanted)     // sorted list
+            return -1;
+        index = *reinterpret_cast<const int16_t*>(node);
+    }
+    return -1;
+}
+
+int GameDllHooks::buildPlayerPalette(const PlayerPaletteAddresses& a, Pixel* const palette)
+{
+    constexpr S32 kPaletteSize = 0x100;
+    constexpr S32 kPlayerRecordSize = 0xB5;
+
+    auto* const g = globals_;
+    std::copy_n(g->getPtr<Pixel>(a.userPalette), kPaletteSize, palette);
+
+    const uint8_t* colour = g->getPtr<uint8_t>(a.playerColours);
+    for (S32 i = 0; i < PlayerColours::kCount; ++i, colour += kPlayerRecordSize)
+        std::memcpy(&palette[PlayerColours::kFirstSlot + i], colour, sizeof(Pixel));
+
+    PlayerColours::keep(palette);
+    return kPaletteSize * sizeof(Pixel);
+}
+
+// Objects re-register unchanged records while the view scrolls. The game checks for duplicates only in the
+// pending list, so each one marked its whole sprite box dirty. Records already in the draw list are skipped.
+int GameDllHooks::addDrawListRecord(const DrawListAddresses& a, const int layer, const uint8_t* const record)
+{
+    auto* const g = globals_;
+
+    const auto* const sprite = *reinterpret_cast<const ImagePaletteSprite* const*>(record + 0x0C);
+    const int recordX = *reinterpret_cast<const int16_t*>(record + 0x02);
+    const int recordY = *reinterpret_cast<const int16_t*>(record + 0x04);
+
+    const int x0 = recordX + sprite->x;
+    const int y0 = recordY + sprite->y;
+    const int x1 = recordX + sprite->x + sprite->width - 1;
+    const int y1 = recordY + sprite->y + sprite->height - 1;
+
+    const int* const screen = g->getPtr<int>(a.screenRect);
+    const int scrollX = g->getValue<int>(a.scrollX);
+    const int scrollY = g->getValue<int>(a.scrollY);
+    if (x0 > screen[2] - scrollX || y0 > screen[3] - scrollY || x1 < screen[0] - scrollX || y1 < screen[1] - scrollY)
+        return -1;
+
+    if (layer >= 0 && layer < 8)
+    {
+        const int existing = findDrawListRecord(g->getPtr<uint8_t>(a.nodes), g->getPtr<int>(a.drawHeads)[layer], record);
+        if (existing != -1)
+            return existing;
+    }
+
+    const int index = g->getFn<int(__cdecl)(int, const uint8_t*)>(a.fnInsert)(layer, record);
+    if (index != -1)
+        sub_10055E00(g->getPtr<int>(a.dirtyGrid), nullptr, 1, x0, y0, x1, y1);
+
+    return index;
+}
+
 void __declspec(noinline) __stdcall  GameDllHooks::sub_1006F120_bg()
 {
     auto* const g = globals_;
@@ -3582,24 +2984,6 @@ void __declspec(noinline) __fastcall GameDllHooks::sub_100BE6C0(PlaneData* self,
     };
 
     drawPlaneCrossOnStrategicMap(self, data);
-}
-
-void __declspec(noinline) __fastcall GameDllHooks::drawMinimapViewportRect(
-    UiElementBase* self, void* /*dummy*/, int x, int y, int width, int height, int color)
-{
-    Zoom::State& zoom = Zoom::GetState();
-    const int scaledWidth = Zoom::ViewportExtentFine(width, zoom.fineScale());
-    const int scaledHeight = Zoom::ViewportExtentFine(height, zoom.fineScale());
-    x += zoom.viewportOffsetX(width);
-    y += zoom.viewportOffsetY(height);
-
-    auto* const g = globals_;
-    const auto drawHorizontal = g->getFn<void(__thiscall)(UiElementBase*, int, int, int, int)>(0x995C0);
-    const auto drawVertical = g->getFn<void(__thiscall)(UiElementBase*, int, int, int, int)>(0x99640);
-    drawHorizontal(self, x, y, scaledWidth, color);
-    drawHorizontal(self, x, y + scaledHeight - 1, scaledWidth, color);
-    drawVertical(self, x, y, scaledHeight, color);
-    drawVertical(self, x + scaledWidth - 1, y, scaledHeight, color);
 }
 
 void __declspec(noinline) __cdecl GameDllHooks::writeScreenshotTga(GameFile* file)
@@ -4165,12 +3549,6 @@ void GameDllHooks::drawFogOnWorld_v2(const FogDrawData& data)
     }
 }
 
-static int s_strategicMapDrawWidth = 0;
-
-static inline int strategicMapDrawWidth(int screenSurfaceWidth)
-{
-    return s_strategicMapDrawWidth > 0 ? s_strategicMapDrawWidth : screenSurfaceWidth;
-}
 
 void GameDllHooks::readStrategicMapFromFile(UiStrategicMapElement* mapData, const ReadStrategicMapData& data)
 {
@@ -4190,6 +3568,13 @@ void GameDllHooks::readStrategicMapFromFile(UiStrategicMapElement* mapData, cons
         data.readFile(miniMapFileHandle, &mapHeight, sizeof(mapHeight));
         data.readFile(miniMapFileHandle, &mapExtraSize, sizeof(mapExtraSize));
 
+        if (mapWidth < 2 || mapHeight < 2 || mapWidth > 0x4000 || mapHeight > 0x4000)
+        {
+            data.closeHandle(miniMapFileHandle);
+            data.deinitHandle(miniMapFileHandle);
+            return;
+        }
+
         unsigned int mapBufferSize = 3 * mapWidth * mapHeight;  // 3 channels for pixel
         uint8_t* mapBuffer = new uint8_t[mapBufferSize];
         data.readFile(miniMapFileHandle, mapBuffer, mapBufferSize);
@@ -4198,34 +3583,27 @@ void GameDllHooks::readStrategicMapFromFile(UiStrategicMapElement* mapData, cons
 
         const int screenWidth = data.cadPtr->surface.width;
         const int screenHeight = data.cadPtr->surface.height;
-        mapData->screenSurfaceWidth = screenWidth;
-        mapData->screenSurfaceHeight = screenHeight;
 
-        double scaleX = static_cast<double>(mapWidth) / screenWidth;
-
-        // Calculate real strategic map height
-        int miniMapScreenWidth = screenWidth;
-        int miniMapScreenHeight = static_cast<int>(mapHeight / scaleX);
-        if (miniMapScreenHeight > screenHeight)
+        int viewWidth = screenWidth;
+        int viewHeight = static_cast<int>(static_cast<int64_t>(mapHeight) * screenWidth / mapWidth);
+        if (viewHeight > screenHeight)
         {
-            // If height is too big, calculate it via Y. The picture is then narrower than the
-            // screen (ultra-wide displays), so it needs a horizontal margin as well
-            scaleX = static_cast<double>(mapHeight) / screenHeight;
-            miniMapScreenHeight = screenHeight;
-            miniMapScreenWidth = static_cast<int>(mapWidth / scaleX);
+            viewHeight = screenHeight;
+            viewWidth = static_cast<int>(static_cast<int64_t>(mapWidth) * screenHeight / mapHeight);
         }
-        double scaleY = static_cast<double>(mapHeight) / miniMapScreenHeight;
+        viewWidth = std::max(viewWidth, 1);
+        viewHeight = std::max(viewHeight, 1);
 
-        // Offsets from border
-        mapData->verticalCenterMargin = (screenHeight - miniMapScreenHeight) / 2;
-        const int horizontalCenterMargin = (screenWidth - miniMapScreenWidth) / 2;
+        mapData->viewWidth = viewWidth;
+        mapData->viewHeight = viewHeight;
+        mapData->verticalCenterMargin = (screenHeight - viewHeight) / 2;
 
-        // The draw hooks derive their projection from it, so it must match the picture
-        s_strategicMapDrawWidth = miniMapScreenWidth;
+        const double scaleX = static_cast<double>(mapWidth) / viewWidth;
+        const double scaleY = static_cast<double>(mapHeight) / viewHeight;
 
-        // Buffer for future usage
-        mapData->srcBuf = (uint8_t*)data.fnNew(3 * screenWidth * screenHeight);
-        memset(mapData->srcBuf, 0, 3 * screenWidth * screenHeight);
+        // The game frees it when the strategic map is closed
+        mapData->srcBuf = (uint8_t*)data.fnNew(3 * viewWidth * viewHeight);
+        memset(mapData->srcBuf, 0, 3 * viewWidth * viewHeight);
 
         // Bilinear interpolation
         auto bilinearInterpolate = [&](double mapXScaled, double mapYScaled, uint8_t& rOut, uint8_t& gOut, uint8_t& bOut)
@@ -4258,25 +3636,27 @@ void GameDllHooks::readStrategicMapFromFile(UiStrategicMapElement* mapData, cons
                 bOut = static_cast<uint8_t>(bTL * wTL + bTR * wTR + bBL * wBL + bBR * wBR);
             };
 
-        for (int screenY = 0; screenY < miniMapScreenHeight; ++screenY)
+        for (int viewY = 0; viewY < viewHeight; ++viewY)
         {
-            int targetY = screenY + mapData->verticalCenterMargin;
-            for (int screenX = 0; screenX < miniMapScreenWidth; ++screenX)
+            for (int viewX = 0; viewX < viewWidth; ++viewX)
             {
-                double mapXScaled = screenX * scaleX;
-                double mapYScaled = screenY * scaleY;
+                double mapXScaled = viewX * scaleX;
+                double mapYScaled = viewY * scaleY;
 
                 uint8_t r, g, b;
                 bilinearInterpolate(mapXScaled, mapYScaled, r, g, b);
 
-                int screenIndex = screenX + horizontalCenterMargin + targetY * screenWidth;
-                mapData->srcBuf[3 * screenIndex + 0] = r;
-                mapData->srcBuf[3 * screenIndex + 1] = g;
-                mapData->srcBuf[3 * screenIndex + 2] = b;
+                int viewIndex = viewX + viewY * viewWidth;
+                mapData->srcBuf[3 * viewIndex + 0] = r;
+                mapData->srcBuf[3 * viewIndex + 1] = g;
+                mapData->srcBuf[3 * viewIndex + 2] = b;
             }
         }
 
         delete[] mapBuffer;
+
+        if (viewWidth < screenWidth)
+            hookStrategicMapClick(mapData);
 
         mapData->isMapLoaded = 1;
     }
@@ -4298,15 +3678,17 @@ void GameDllHooks::drawFogOnStrategicMap(UiStrategicMapElement* mapData, const F
     int clip[4];
     data.fnWriteClipRect(clip, mapData->clipLeft, mapData->clipTop, mapData->clipRight, mapData->clipBottom);
 
-    // clipRight/clipBottom are inclusive and the +16/+8 rounds up to the fog cell grid, so both
-    // must be clamped: srcBuf and dstBuf only hold screenSurfaceWidth * screenSurfaceHeight pixels
-    clip[0] = std::max(clip[0], 0);
-    clip[1] = std::max(clip[1], 0);
-    clip[2] = std::min(clip[2] + 16, mapData->screenSurfaceWidth);
-    clip[3] = std::min(clip[3] + 8, mapData->screenSurfaceHeight);
+    clip[2] += 16;
+    clip[3] += 8;
 
     // Calculate fog
-    const double scale = 64.0 * data.mapHeight / strategicMapDrawWidth(mapData->screenSurfaceWidth);
+    const int viewW = mapData->viewWidth;
+    const int viewH = mapData->viewHeight;
+    const int viewLeft = strategicMapLeft(mapData);
+    const int viewTop = mapData->verticalCenterMargin;
+    const int centerX = viewLeft + viewW / 2;
+
+    const double scale = 64.0 * data.mapHeight / viewW;
     const double scale2 = scale / 32.0;
 
     const auto getFogCount = [&](int index) -> int {
@@ -4318,21 +3700,24 @@ void GameDllHooks::drawFogOnStrategicMap(UiStrategicMapElement* mapData, const F
         return cnt;
         };
 
-    const int halfScreenW = mapData->screenSurfaceWidth / 2;
-    const int screenH = mapData->screenSurfaceHeight;
+    // The widened clip rect goes past the picture and the screen
+    const int xBegin = std::max(clip[0], viewLeft);
+    const int xEnd = std::min(clip[2], viewLeft + viewW);
+    const int yBegin = std::max(clip[1], viewTop);
+    const int yEnd = std::min(clip[3], viewTop + viewH);
 
-    for (int y = clip[1]; y < clip[3]; ++y)
+    for (int y = yBegin; y < yEnd; ++y)
     {
-        for (int x = clip[0]; x < clip[2]; ++x)
+        for (int x = xBegin; x < xEnd; ++x)
         {
-            const int dx = (x - halfScreenW) >> 1;
-            const int mapY1 = static_cast<int>((y + dx - mapData->verticalCenterMargin) * scale2);
-            const int mapY2 = static_cast<int>((y - dx - mapData->verticalCenterMargin) * scale2);
+            const int dx = (x - centerX) >> 1;
+            const int mapY1 = static_cast<int>((y + dx - viewTop) * scale2);
+            const int mapY2 = static_cast<int>((y - dx - viewTop) * scale2);
 
             if (mapY1 < 1 || mapY2 < 1 || mapY1 >= data.mapHeight - 1 || mapY2 >= data.mapWidth - 1)
                 continue;
 
-            uint8_t* src = &mapData->srcBuf[3 * x + 3 * mapData->screenSurfaceWidth * (screenH - y - 1)];
+            const uint8_t* src = &mapData->srcBuf[3 * ((x - viewLeft) + viewW * (viewH - 1 - (y - viewTop)))];
 
             int r = src[2];
             int gCol = src[1];
@@ -4358,17 +3743,16 @@ void GameDllHooks::drawFogOnStrategicMap(UiStrategicMapElement* mapData, const F
     }
 
     // Draw screen rectangle
-    const int nativeRectWidth = static_cast<int>(mapData->screenSurfaceWidth / scale);
-    const int nativeRectHeight = static_cast<int>(mapData->screenSurfaceHeight / scale);
-    const int nativeLeft = static_cast<int>(mapData->screenSurfaceWidth / 2 + data.mapPosX / scale);
-    const int nativeBottom = static_cast<int>(mapData->verticalCenterMargin + data.mapPosY / scale);
-    Zoom::State& zoom = Zoom::GetState();
-    const int rectWidth = Zoom::ViewportExtentFine(nativeRectWidth, zoom.fineScale());
-    const int rectHeight = Zoom::ViewportExtentFine(nativeRectHeight, zoom.fineScale());
+    int shownWidth = data.cadPtr->surface.width;
+    int shownHeight = data.cadPtr->surface.height;
+    LiveZoom::ShownSize(shownWidth, shownHeight);
 
-    int left = nativeLeft + zoom.viewportOffsetX(nativeRectWidth);
+    int rectWidth = static_cast<int>(shownWidth / scale);
+    int rectHeight = static_cast<int>(shownHeight / scale);
+
+    int left = static_cast<int>(centerX + data.mapPosX / scale);
     int right = left + rectWidth - 1;
-    int bottom = nativeBottom + zoom.viewportOffsetY(nativeRectHeight);
+    int bottom = static_cast<int>(viewTop + data.mapPosY / scale);
     int top = bottom + rectHeight - 1;
 
     const int w = right - left + 1;
@@ -4381,8 +3765,8 @@ void GameDllHooks::drawFogOnStrategicMap(UiStrategicMapElement* mapData, const F
 
     // This value (1.2f) was found empirically
     data.drawPlaneCrosses(
-        mapData->screenSurfaceWidth / 2,
-        static_cast<int>(mapData->verticalCenterMargin * 1.2f),
+        centerX,
+        static_cast<int>(viewTop * 1.2f),
         static_cast<int>(scale)
     );
 
@@ -4392,8 +3776,8 @@ void GameDllHooks::drawFogOnStrategicMap(UiStrategicMapElement* mapData, const F
 
     reinterpret_cast<void(__thiscall*)(uintptr_t*, int, int, uint32_t, uint32_t)>(drawOverlay)(
         data.strategicMapOverlay,
-        mapData->screenSurfaceWidth / 2,
-        mapData->verticalCenterMargin,
+        centerX,
+        viewTop,
         static_cast<uint32_t>(scaleBits),
         static_cast<uint32_t>(scaleBits >> 32)
     );
@@ -4409,8 +3793,8 @@ void GameDllHooks::drawFogOnStrategicMap(UiStrategicMapElement* mapData, const F
 
         fn(
             obj,
-            vx + mapData->screenSurfaceWidth / 2 - vy,
-            mapData->verticalCenterMargin + ((vx + vy) >> 1)
+            vx + centerX - vy,
+            viewTop + ((vx + vy) >> 1)
         );
     }
 }
@@ -4419,22 +3803,21 @@ void GameDllHooks::drawScreenRectOnStrategicMap(UiStrategicMapElement* mapData, 
 {
     data.fn1(mapData, offsetX, offsetY);
 
-    const int width = mapData->screenSurfaceWidth;
-    const double scale = 64.0 * data.mapHeight / strategicMapDrawWidth(width);
-    const int nativeRectWidth = static_cast<int>(width / scale);
-    const int nativeRectHeight = static_cast<int>(mapData->screenSurfaceHeight / scale);
-    Zoom::State& zoom = Zoom::GetState();
+    // Must match the rect drawFogOnStrategicMap draws: these mark its old and new places for redraw.
+    int shownWidth = g_moduleState->surface.width;
+    int shownHeight = g_moduleState->surface.height;
+    LiveZoom::ShownSize(shownWidth, shownHeight);
 
     auto drawRect = [&](int centerX, int centerY)
         {
-            const int rectWidth = Zoom::ViewportExtentFine(nativeRectWidth, zoom.fineScale());
-            const int rectHeight = Zoom::ViewportExtentFine(nativeRectHeight, zoom.fineScale());
+            const double scale = 64.0 * data.mapHeight / mapData->viewWidth;
 
-            int left = static_cast<int>(width / 2 + centerX / scale) +
-                zoom.viewportOffsetX(nativeRectWidth);
+            int rectWidth = static_cast<int>(shownWidth / scale);
+            int rectHeight = static_cast<int>(shownHeight / scale);
+
+            int left = static_cast<int>(strategicMapLeft(mapData) + mapData->viewWidth / 2 + centerX / scale);
             int right = left + rectWidth - 1;
-            int top = static_cast<int>(mapData->verticalCenterMargin + centerY / scale) +
-                zoom.viewportOffsetY(nativeRectHeight);
+            int top = static_cast<int>(mapData->verticalCenterMargin + centerY / scale);
             int bottom = top + rectHeight - 1;
 
             data.fn2(mapData, left, top, right, bottom);
@@ -4461,508 +3844,41 @@ void GameDllHooks::drawPlaneCrossOnStrategicMap(PlaneData* mapData, const PlaneM
     data.drawVertLine(data.mapData, mapX, mapY - 2, 5, data.colors[mapData->teamId]);
 }
 
-bool GameDllHooks::uiScaled(const UiElementBase* self)
+int GameDllHooks::strategicMapLeft(const UiStrategicMapElement* mapData)
 {
-    return UIScale::Active() && self->type != UIFilter::getCustomType() &&
-        (!self->uiEventArea || isScalableUiTag(self->uiEventArea->tag));
+    if (mapData->viewWidth <= 0)
+        return 0;
+
+    return std::max((g_moduleState->surface.width - mapData->viewWidth) / 2, 0);
 }
 
-// The game gives a position from the logical left-top; the mouse is on the real screen.
-// A point outside the scaled element maps outside the logical one: the callers' bounds
-// checks see it, and a forced handler (a capture) still gets it, as in the original.
-void GameDllHooks::mapUiPoint(const UiElementBase* self, int& x, int& y)
+void GameDllHooks::hookStrategicMapClick(UiStrategicMapElement* mapData)
 {
-    if (!uiScaled(self))
+    // Patching the vtable slot avoids a per-version address of the handler
+    auto* const slot = reinterpret_cast<uintptr_t*>(&mapData->vtable->handleCursorClick);
+    const uintptr_t hook = reinterpret_cast<uintptr_t>(&strategicMapClick);
+
+    if (*slot == hook)
         return;
-    x = UIScale::UnmapX(x + self->leftX, Screen::width_) - self->leftX;
-    y = UIScale::UnmapY(y + self->topY, Screen::height_) - self->topY;
-}
 
-UIScale::Rect GameDllHooks::scaledUiRect(const UiElementBase* self)
-{
-    if (uiScaled(self))
-        return UIScale::MapRect(self->leftX, self->topY, self->rightX, self->bottomY, Screen::width_, Screen::height_);
-    return { self->leftX, self->topY, self->rightX - self->leftX + 1, self->bottomY - self->topY + 1 };
-}
-
-UIScale::Rect GameDllHooks::areaScreenRect(const UiEventArea* area)
-{
-    if (UIScale::Active() && isScalableUiTag(area->tag) && area->width > 0 && area->height > 0)
-        return UIScale::MapRect(
-            area->x, area->y, area->x + area->width - 1, area->y + area->height - 1, Screen::width_, Screen::height_);
-    return { area->x, area->y, area->width, area->height };
-}
-
-// The event position inside the area, in the area's own pixels.
-int GameDllHooks::areaLocalX(const UiEventArea* area, int x)
-{
-    return (UIScale::Active() && isScalableUiTag(area->tag) ? UIScale::UnmapX(x, Screen::width_) : x) - area->x;
-}
-
-int GameDllHooks::areaLocalY(const UiEventArea* area, int y)
-{
-    return (UIScale::Active() && isScalableUiTag(area->tag) ? UIScale::UnmapY(y, Screen::height_) : y) - area->y;
-}
-
-// The element's whole buffer on the surface, nearest pixel. Elements are opaque.
-bool GameDllHooks::blitScaledUiElement(const UiElementBase* ui, const DrawDecorUiElementData* data, bool* wroteCursor)
-{
-    if (wroteCursor)
-        *wroteCursor = false;
-    const int width = ui->rightX - ui->leftX + 1;
-    const int height = ui->bottomY - ui->topY + 1;
-    if (!ui->sprites || width <= 0 || height <= 0 || ui->stride < width)
-        return false;
-
-    const UIScale::Rect r = scaledUiRect(ui);
-    const int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
-    const int x1 = std::min(Screen::width_, r.x + r.width), y1 = std::min(Screen::height_, r.y + r.height);
-    if (x1 <= x0 || y1 <= y0)
-        return false;
-
-    static std::vector<Pixel> scaled;
-    try
-    {
-        scaled.resize(static_cast<size_t>(x1 - x0) * (y1 - y0));
-    }
-    catch (...)
-    {
-        return false;
-    }
-
-    // Bilinear: the buffers are pixel art, and nearest pixel makes uneven strokes at a fractional scale.
-    static std::vector<Tap> columns, rows;
-    buildTaps(columns, x0, x1 - x0, Screen::width_, UIScale::GetState().logicalWidth, ui->leftX, width);
-    buildTaps(rows, y0, y1 - y0, Screen::height_, UIScale::GetState().logicalHeight, ui->topY, height);
-
-    Pixel* out = scaled.data();
-    for (const Tap& ty : rows)
-    {
-        const Pixel* const row0 = ui->sprites + static_cast<size_t>(ty.i0) * ui->stride;
-        const Pixel* const row1 = ui->sprites + static_cast<size_t>(ty.i1) * ui->stride;
-        for (const Tap& tx : columns)
-        {
-            const Pixel taps[4] = { row0[tx.i0], row0[tx.i1], row1[tx.i0], row1[tx.i1] };
-            Pixel mixed;
-            *out++ = blendPixels(taps, tx.weight, ty.weight, false, 0, mixed) ? mixed : taps[0];
-        }
-    }
-
-    const int w = x1 - x0, h = y1 - y0;
-    LastBlit& last = g_lastBlits[ui];
-    last.frame = g_uiFrame;
-
-    // The cursor is on the surface over this element: leave its pixels alone while they are the
-    // ones written last frame (they are, unless the element changed there).
-    const CursorRect cursor = data
-        ? cursorRectOf(data->cursorSavedX, data->cursorSavedY, data->cursorSavedWidth, data->cursorSavedHeight)
-        : CursorRect{};
-    const int cl = std::max(x0, cursor.left), ct = std::max(y0, cursor.top);
-    const int cr = std::min(x1, cursor.right), cb = std::min(y1, cursor.bottom);
-    const bool underCursor = cursor.valid && cr > cl && cb > ct;
-    bool keepCursorPixels = false;
-    // Not where this frame's present loop copied the world under the cursor: the world is
-    // presented under scaled elements (they close no area), so it is there now, not the element.
-    if (underCursor && !g_worldUnderCursor && !cursor.overlaps(g_uiRepaint) &&
-        last.x == x0 && last.y == y0 && last.width == w && last.height == h)
-    {
-        keepCursorPixels = true;
-        for (int y = ct; y < cb && keepCursorPixels; ++y)
-            keepCursorPixels = std::equal(
-                scaled.data() + static_cast<size_t>(y - y0) * w + (cl - x0),
-                scaled.data() + static_cast<size_t>(y - y0) * w + (cr - x0),
-                last.pixels.data() + static_cast<size_t>(y - y0) * w + (cl - x0));
-    }
-
-    if (!keepCursorPixels)
-        copyToRendererSurfaceRect(0, 0, w, h, x0, y0, w, scaled.data());
-    else
-    {
-        // Above, below, left of and right of the cursor's rectangle.
-        const auto part = [&](int left, int top, int right, int bottom)
-        {
-            if (right > left && bottom > top)
-                copyToRendererSurfaceRect(left - x0, top - y0, right - left, bottom - top, left, top, w, scaled.data());
-        };
-        part(x0, y0, x1, ct);
-        part(x0, cb, x1, y1);
-        part(x0, ct, cl, cb);
-        part(cr, ct, x1, cb);
-    }
-    if (underCursor && !keepCursorPixels)
-    {
-        g_cursorDisturbed = true;
-        if (wroteCursor)
-            *wroteCursor = true;
-    }
-
-    last.x = x0;
-    last.y = y0;
-    last.width = w;
-    last.height = h;
-    last.pixels = scaled;
-    return true;
-}
-
-// After the world is presented. Not marked for the present loop: mask 16 copies the world over the tile.
-void GameDllHooks::drawScaledUiElements(const DrawDecorUiElementData& data, UiElementBase* cover)
-{
-    // Only the elements over the cover, if any (it is not scaled itself).
-    UiElementBase* lowest = cover ? cover : data.uiElement;
-    while (!cover && lowest && lowest->prev)
-        lowest = lowest->prev;
-
-    ++g_uiFrame;
-    g_cursorDisturbed = false;
-    for (UiElementBase* ui = lowest; ui; ui = ui->next)
-    {
-        bool wroteCursor = false;
-        if (GetUIFilter().shouldIgnore(ui->type) || !uiScaled(ui) || !blitScaledUiElement(ui, &data, &wroteCursor))
-            continue;
-
-        // What the game restores under its cursor is older than this write. Only an element's
-        // pixels are fresh: the surface elsewhere still has the cursor of the last frame.
-        if (wroteCursor)
-        {
-            const UIScale::Rect r = scaledUiRect(ui);
-            Zoom::GetState().refreshCursorSaveRect(
-                static_cast<const Pixel*>(g_moduleState->surface.renderer),
-                static_cast<int>(g_moduleState->pitch / sizeof(Pixel)), Zoom::Rect{ r.x, r.y, r.width, r.height },
-                data.surfaceWidth, data.surfaceHeight,
-                data.cursorSavedX, data.cursorSavedY, data.cursorSavedWidth, data.cursorSavedHeight,
-                data.cursorSavedPixels);
-        }
-    }
-
-    // Elements that are gone.
-    for (auto it = g_lastBlits.begin(); it != g_lastBlits.end();)
-        it = it->second.frame == g_uiFrame ? std::next(it) : g_lastBlits.erase(it);
-
-    // The decorations (in-game menu frame details, chat) go over the elements.
-    drawScaledDecor(data);
-
-    // The game redraws its cursor only when told to: tell it when this frame wrote over it.
-    if (g_cursorDisturbed && data.cursorRedrawFlag)
-        *data.cursorRedrawFlag = 1;
-}
-
-// Before the present, so that the world can go back first where it must: the decorations
-// (in-game menu frame details, chat) of this frame, scaled, into g_decorNow. A decoration
-// draws itself at logical positions, into any UI buffer it is given (the zoom presentation
-// uses the same callback). Give it a logical-size buffer of the transparent colour (magenta:
-// the engine's palette conversion never makes it), then scale the pixels it drew.
-// True when some of last frame's scaled pixels are gone: a decoration that changes marks its
-// tiles in its own (logical) pixels, not where it was drawn, so its old pixels (a sent chat
-// line, a closed input line) are marked here for the world to cover them. Only where they are
-// over the world: the scaled elements are blitted whole on each frame, and the surface is on
-// screen while the frame is made, so the world presented under them shows as a blink.
-// `gone` gets the tiles that held a gone pixel, under the elements too.
-bool GameDllHooks::composeScaledDecor(const DrawDecorUiElementData& data, UiElementBase* cover, Zoom::Rect& gone)
-{
-    gone = {};
-    constexpr Pixel kKey = 0xF81F;
-    const int lw = UIScale::GetState().logicalWidth, lh = UIScale::GetState().logicalHeight;
-    const int width = Screen::width_, height = Screen::height_;
-    const size_t screenPixels = static_cast<size_t>(width) * height;
-    g_decorBox = {};
-    if (cover)
-        g_decorLastValid = false;
-    else
-        g_coverDecorBox = {};
-    if (!UIScale::Active() || !g_moduleState || !g_moduleState->surface.renderer)
-    {
-        g_decorLastValid = false;
-        g_coverDecorBox = {};
-        return false;
-    }
-
-    static std::vector<Pixel> scratch;
-    static std::vector<U8> levels;  // a fading chat line's pixels: their vanish level (renderer's VanishCapture)
-    try
-    {
-        scratch.assign(static_cast<size_t>(lw) * lh, kKey);
-        levels.assign(scratch.size(), 0);
-        if (g_decorLast.size() != screenPixels)
-            g_decorLastValid = false;
-    }
-    catch (...)
-    {
-        g_decorLastValid = false;
-        return false;
-    }
-
-    UiElementBase target{};
-    target.sprites = scratch.data();
-    target.stride = lw;
-    target.rightX = target.clipRight = lw - 1;
-    target.bottomY = target.clipBottom = lh - 1;
-
-    // A fading pixel blends with what is under it: here the key, which turns it pink. It is
-    // drawn whole instead, with its level, and blended with the world in drawScaledDecor.
-    using Fn = void(__thiscall*)(UIRenderElement*, UiElementBase*);
-    g_vanishCapture = { scratch.data(), levels.data(), levels.size(), kKey };
-    for (UIRenderElement* uiObj = data.uiRenderElem; uiObj; uiObj = uiObj->prev)
-        if (!GetUIFilter().shouldIgnoreDecor(uiObj->type) && (!cover || uiObj->type > cover->type))
-            reinterpret_cast<Fn>(uiObj->vtable[8])(uiObj, &target);
-    g_vanishCapture = {};
-
-    // The logical pixels the decorations drew, as a box, then those on the screen (bilinear,
-    // the key not counting; two pixels of margin for the filter).
-    int minX = lw, minY = lh, maxX = -1, maxY = -1;
-    for (int y = 0; y < lh; ++y)
-    {
-        const Pixel* const row = scratch.data() + static_cast<size_t>(y) * lw;
-        for (int x = 0; x < lw; ++x)
-            if (row[x] != kKey)
-            {
-                minX = std::min(minX, x);
-                maxX = std::max(maxX, x);
-                minY = std::min(minY, y);
-                maxY = std::max(maxY, y);
-            }
-    }
-
-    bool fading = false;
-    if (maxX >= 0)
-    {
-        const int x0 = std::max(0, UIScale::MapX(minX, width) - 2), x1 = std::min(width, UIScale::MapX(maxX + 1, width) + 2);
-        const int y0 = std::max(0, UIScale::MapY(minY, height) - 2), y1 = std::min(height, UIScale::MapY(maxY + 1, height) + 2);
-        static std::vector<Tap> columns, rows;
-        buildTaps(columns, x0, x1 - x0, width, lw, 0, lw);
-        buildTaps(rows, y0, y1 - y0, height, lh, 0, lh);
-        try
-        {
-            g_decorNow.assign(screenPixels, kKey);
-            g_decorFade.assign(screenPixels, 0);
-        }
-        catch (...)
-        {
-            g_decorLastValid = false;
-            return false;
-        }
-        for (int y = y0; y < y1; ++y)
-        {
-            const Tap& ty = rows[y - y0];
-            const Pixel* const row0 = scratch.data() + static_cast<size_t>(ty.i0) * lw;
-            const Pixel* const row1 = scratch.data() + static_cast<size_t>(ty.i1) * lw;
-            const U8* const fade0 = levels.data() + static_cast<size_t>(ty.i0) * lw;
-            const U8* const fade1 = levels.data() + static_cast<size_t>(ty.i1) * lw;
-            for (int x = x0; x < x1; ++x)
-            {
-                const Tap& tx = columns[x - x0];
-                const Pixel taps[4] = { row0[tx.i0], row0[tx.i1], row1[tx.i0], row1[tx.i1] };
-                Pixel mixed;
-                if (blendPixels(taps, tx.weight, ty.weight, true, kKey, mixed))
-                {
-                    const size_t at = static_cast<size_t>(y) * width + x;
-                    g_decorNow[at] = mixed;
-                    g_decorFade[at] = std::max({ fade0[tx.i0], fade0[tx.i1], fade1[tx.i0], fade1[tx.i1] });
-                    fading |= g_decorFade[at] != 0;
-                }
-            }
-        }
-        g_decorBox = { x0, y0, x1 - x0, y1 - y0 };
-    }
-
-    // Under the strategic map, only those above it (as the game composes them into an element):
-    // the map carries them in its own buffer, so that its own repaints (after this hook, and on
-    // the frames that skip it) keep them. It repaints whole, from fresh map pixels, when they change.
-    if (cover)
-    {
-        bool changed = g_decorBox.width > 0 || g_coverDecorBox.width > 0;
-        if (g_decorBox.width > 0 && g_coverDecorBox.width > 0 && g_coverDecor.size() == screenPixels)
-        {
-            changed = false;
-            const Zoom::Rect both = UnionRect(g_coverDecorBox, g_decorBox);
-            for (int y = both.y; y < both.y + both.height && !changed; ++y)
-            {
-                const size_t at = static_cast<size_t>(y) * width + both.x;
-                changed = !std::equal(g_decorNow.begin() + at, g_decorNow.begin() + at + both.width, g_coverDecor.begin() + at);
-            }
-        }
-        if (changed)
-        {
-            g_coverDecor.swap(g_decorNow);
-            g_coverDecorBox = g_decorBox;
-            cover->vtable->fn2(cover);
-        }
-        g_decorBox = {};  // not drawn over the frame
-        return false;
-    }
-
-    // The elements drawScaledUiElements blits.
-    static std::vector<UIScale::Rect> elements;
-    elements.clear();
-    for (UiElementBase* ui = data.uiElement; ui; ui = ui->prev)
-        if (!GetUIFilter().shouldIgnore(ui->type) && uiScaled(ui))
-            elements.push_back(scaledUiRect(ui));
-    const auto underElement = [](int x, int y)
-    {
-        for (const UIScale::Rect& r : elements)
-            if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
-                return true;
-        return false;
-    };
-
-    // A fading pixel blends with the world under it, which must be this frame's: the world
-    // goes back under it on each frame (over the elements, which are blitted whole anyway).
-    if (fading)
-    {
-        const Zoom::Rect& box = g_decorBox;
-        for (int ty = box.y & ~7; ty < box.y + box.height; ty += 8)
-            for (int tx = box.x & ~15; tx < box.x + box.width; tx += 16)
-            {
-                bool overWorld = false;
-                for (int y = std::max(ty, box.y); y < std::min(ty + 8, box.y + box.height) && !overWorld; ++y)
-                    for (int x = std::max(tx, box.x); x < std::min(tx + 16, box.x + box.width) && !overWorld; ++x)
-                        overWorld = g_decorFade[static_cast<size_t>(y) * width + x] != 0 && !underElement(x, y);
-                if (overWorld)
-                    sub_10055E00(data.closedAreaGameDataArray, nullptr, 16, tx, ty, tx + 15, ty + 7);
-            }
-    }
-
-    // Both buffers hold the key outside their boxes: compare their union.
-    if (!g_decorLastValid || g_decorLastBox.width <= 0)
-        return false;
-    bool changed = g_decorBox.width <= 0;
-    const Zoom::Rect both = UnionRect(g_decorLastBox, g_decorBox);
-    for (int y = both.y; y < both.y + both.height && !changed; ++y)
-    {
-        const size_t at = static_cast<size_t>(y) * width + both.x;
-        changed = !std::equal(g_decorNow.begin() + at, g_decorNow.begin() + at + both.width, g_decorLast.begin() + at);
-    }
-    if (!changed)
-        return false;
-
-    // Last frame's pixels, tile by tile (16 x 8): a pixel is gone when this frame draws none there.
-    const bool noneNow = g_decorBox.width <= 0;  // g_decorNow is not this frame's then
-    const Zoom::Rect& last = g_decorLastBox;
-    for (int ty = last.y & ~7; ty < last.y + last.height; ty += 8)
-        for (int tx = last.x & ~15; tx < last.x + last.width; tx += 16)
-        {
-            const int x0 = std::max(tx, last.x), x1 = std::min(tx + 16, last.x + last.width);
-            const int y0 = std::max(ty, last.y), y1 = std::min(ty + 8, last.y + last.height);
-            bool goneHere = false, overWorld = false;
-            for (int y = y0; y < y1 && !overWorld; ++y)
-                for (int x = x0; x < x1 && !overWorld; ++x)
-                {
-                    const size_t at = static_cast<size_t>(y) * width + x;
-                    if (g_decorLast[at] == kKey || (!noneNow && g_decorNow[at] != kKey))
-                        continue;
-                    goneHere = true;
-                    overWorld = !underElement(x, y);
-                }
-            if (overWorld)
-                sub_10055E00(data.closedAreaGameDataArray, nullptr, 16, tx, ty, tx + 15, ty + 7);
-            if (goneHere)
-                gone = UnionRect(gone, { tx, ty, 16, 8 });
-        }
-    return gone.width > 0;
-}
-
-// After the world and the scaled elements: what composeScaledDecor made, on the surface.
-void GameDllHooks::drawScaledDecor(const DrawDecorUiElementData& data)
-{
-    constexpr Pixel kKey = 0xF81F;
-    if (g_decorBox.width <= 0 || !g_moduleState || !g_moduleState->surface.renderer)
-    {
-        g_decorLastValid = false;
-        g_decorLastBox = {};
+    DWORD oldProtect;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &oldProtect))
         return;
-    }
 
-    const int width = Screen::width_;
-    const int x0 = g_decorBox.x, x1 = g_decorBox.x + g_decorBox.width;
-    const int y0 = g_decorBox.y, y1 = g_decorBox.y + g_decorBox.height;
-    auto* const surface = static_cast<uint8_t*>(g_moduleState->surface.renderer);
-    const uint32_t pitch = g_moduleState->pitch;
+    strategicMapClickOriginal_ = reinterpret_cast<decltype(strategicMapClickOriginal_)>(*slot);
+    *slot = hook;
 
-    // As for the elements: what the cursor covers is written only when it changed since the
-    // last frame, unless the world went over it this frame.
-    const CursorRect cursor = cursorRectOf(
-        data.cursorSavedX, data.cursorSavedY, data.cursorSavedWidth, data.cursorSavedHeight);
-    for (int y = y0; y < y1; ++y)
-    {
-        Pixel* const out = reinterpret_cast<Pixel*>(surface + static_cast<size_t>(y) * pitch);
-        if (Zoom::GetState().trackingWorldWrites())
-            Zoom::GetState().captureWorldWrite(out + x0, (x1 - x0) * sizeof(Pixel));
-        for (int x = x0; x < x1; ++x)
-        {
-            const size_t at = static_cast<size_t>(y) * width + x;
-            Pixel mixed = g_decorNow[at];
-            if (mixed == kKey)
-                continue;
-            const bool fading = g_decorFade.size() == g_decorNow.size() && g_decorFade[at] != 0;
-            if (fading)
-                mixed = Zoom::Blend565(mixed, out[x], g_decorFade[at] >> 1);  // as the vanishing blitter: level / 32 of the world
-            if (cursor.hits(x, y))
-            {
-                // What the game puts back when it erases its cursor must be the decoration,
-                // not the world it saved under it (the screen shows that as a hole as soon
-                // as the cursor is redrawn in place, and as a trail when it moves).
-                Pixel* const saved = Zoom::GetState().cursorSavePixel(width, Screen::height_,
-                    data.cursorSavedX, data.cursorSavedY, data.cursorSavedWidth, data.cursorSavedHeight,
-                    data.cursorSavedPixels, x, y);
-                if (!fading && !g_cursorDisturbed && !g_worldUnderCursor && !g_uiRepaint.hits(x, y) &&
-                    g_decorLastValid && g_decorLast[at] == mixed)
-                {
-                    // Unchanged: the cursor stays on screen, the game redraws it over its
-                    // corrected save-under.
-                    if (saved && *saved != mixed)
-                    {
-                        *saved = mixed;
-                        g_cursorDisturbed = true;
-                    }
-                    continue;
-                }
-                if (saved)
-                    *saved = mixed;
-                g_cursorDisturbed = true;
-            }
-            out[x] = mixed;
-        }
-    }
-
-    g_decorLast.swap(g_decorNow);
-    g_decorLastBox = g_decorBox;
-    g_decorLastValid = true;
+    VirtualProtect(slot, sizeof(*slot), oldProtect, &oldProtect);
 }
 
-// The game marks the area of an element it adds or removes in its own (logical)
-// pixels, which is not where the scaled element was. Redraw the whole screen when
-// the list of scaled elements changes. Under the strategic map, the world must not
-// come back (this runs after the closed areas, the map re-blits only its marked UI
-// tiles, and the world stayed until the map was closed): the map repaints itself
-// whole instead, as the game asks every element to on a full UI repaint (+0x04).
-bool GameDllHooks::invalidateOnUiListChange(const DrawDecorUiElementData& data, UiElementBase* cover)
+void __fastcall GameDllHooks::strategicMapClick(UiStrategicMapElement* self, void* /*dummy*/, UiEvent* event)
 {
-    static uint64_t last = 0;
+    // The game's handler assumes the picture starts at x = 0
+    const int left = strategicMapLeft(self);
 
-    uint64_t hash = 0;
-    if (UIScale::Active())
-    {
-        hash = 1469598103934665603ull;
-        const auto mix = [&hash](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
-        for (const UiElementBase* ui = data.uiElement; ui; ui = ui->prev)
-        {
-            if (GetUIFilter().shouldIgnore(ui->type) || !uiScaled(ui))
-                continue;
-            mix(reinterpret_cast<uintptr_t>(ui));
-            mix(static_cast<uint32_t>(ui->leftX));
-            mix(static_cast<uint32_t>(ui->topY));
-            mix(static_cast<uint32_t>(ui->rightX));
-            mix(static_cast<uint32_t>(ui->bottomY));
-        }
-    }
-
-    if (hash == last)
-        return false;
-    last = hash;
-    if (cover)
-        cover->vtable->fn2(cover);
-    else
-        sub_10055E00(data.closedAreaGameDataArray, nullptr, 30, 0, 0, Screen::width_ - 1, Screen::height_ - 1);
-    return true;
+    event->x -= left;
+    strategicMapClickOriginal_(self, event);
+    event->x += left;
 }
 
 void GameDllHooks::addUiElement(UiElementBase* elem, const AddUiElementData& data)
@@ -5031,25 +3947,6 @@ void GameDllHooks::drawUiElement(UiElementBase* self, const DrawUiElementData& d
 
     GameData v6{};
 
-    // Scaled elements are drawn whole on each frame, by drawScaledUiElements. Still take the
-    // tiles wholly under them, as the original draw takes its own: the list runs top first, and
-    // an unscaled element below (the strategic map) blits any tile left marked, a pending
-    // compose (2) included, over the scaled pixels. The partial tiles stay with the map, which
-    // puts the scaled pixels into its buffer before it blits them (putOverCover).
-    if (uiScaled(self))
-    {
-        const UIScale::Rect r = scaledUiRect(self);
-        v6.mask = 0xFF;
-        v6.maskValue = 0xFC;
-        v6.x = (r.x + 15) >> 4;
-        v6.y = (r.y + 7) >> 3;
-        v6.maxX = (r.x + r.width) >> 4;
-        v6.maxY = (r.y + r.height) >> 3;
-        if (v6.maxX > v6.x && v6.maxY > v6.y && sub_79900(dword_103B708, &v6))
-            while (sub_79950(dword_103B708, &v6)) {}
-        return;
-    }
-
     v6.mask = 0xFF;
     v6.maskValue = 0xFE;
 
@@ -5063,34 +3960,19 @@ void GameDllHooks::drawUiElement(UiElementBase* self, const DrawUiElementData& d
     v6.x = tileX;
     v6.y = tileY;
 
-    const bool cover = UIScale::Active() && self->sprites && isScreenCover(self, Screen::width_, Screen::height_);
     if (sub_79900(dword_103B708, &v6))
     {
         do
         {
-            if (cover)
-                putOverCover(self, v6.alignX, v6.alignY, v6.allowX, v6.allowY);
             sub_98410(v6.alignX - self->leftX, v6.alignY - self->topY, v6.allowX - v6.alignX + 1, v6.allowY - v6.alignY + 1, self->leftX, self->topY, &self->sprites);
         } while (sub_79950(dword_103B708, &v6));
     }
-
 }
 
 void GameDllHooks::calculateClosedArea(UiElementBase* self, const CalculateClosedAreaData& data)
 {
-    if (GetUIFilter().shouldIgnore(self->type))
+    if (GetUIFilter().shouldIgnore(self->type) || LiveZoom::IsActive())
         return;
-
-    if (uiScaled(self))
-    {
-        // A scaled element closes nothing. Closing clears the world's marks (restore from the
-        // back surface, present, passes) over the tiles, and aircraft are drawn into the main
-        // surface every frame, whatever the marks: under a closed tile they were never erased,
-        // and the copies came out from under the panel as a trail (the camera scroll moves the
-        // main surface). The world is presented under the element (it is blitted whole on
-        // each frame, in the off-screen frame), like the unscaled UI did before it closed.
-        return;
-    }
 
     data.fn_794B0(data.dword_103CF10, 30, self->leftX, self->topY, self->rightX, self->bottomY);
 }
@@ -5099,8 +3981,6 @@ int  __declspec(noinline) __fastcall GameDllHooks::calculateCursorType(UiElement
 {
     if (GetUIFilter().shouldIgnore(self->type))
         return 0;
-
-    mapUiPoint(self, x, y);
 
     if (self->forced)
     {
@@ -5141,71 +4021,21 @@ int  __declspec(noinline) __fastcall GameDllHooks::calculateCursorType(UiElement
     return 1;
 }
 
-// The hint of the element under the cursor (slot after the cursor type; it fills the
-// text of the bottom bar), as the original, with the position mapped. `out` is
-// type byte + 4 bytes of payload: 2 + text pointer, or 3 + callback, tag and index.
-int __declspec(noinline) __fastcall GameDllHooks::getUiHint(UiElementBase* self, void* /*dummy*/, int x, int y, char* out)
+// Event coordinates inside an area. Zoomed, the battlefield gets them where the stretched
+// picture shows the mouse.
+static void areaEventPoint(const int tag, const int left, const int top, int& x, int& y)
 {
-    if (GetUIFilter().shouldIgnore(self->type))
-        return 0;
-    mapUiPoint(self, x, y);
+    if (tag == 'FILD')
+        LiveZoom::ToView(x, y);
 
-    using ZoneHint = int(__thiscall*)(ZoneHandler*, int, int, char*);
-    const auto hint = [](ZoneHandler* zone, int zx, int zy, char* buffer)
-    {
-        return reinterpret_cast<ZoneHint>(reinterpret_cast<void**>(zone->vtable)[0x30 / sizeof(void*)])(zone, zx, zy, buffer);
-    };
-
-    // A forced handler (or the zone under the point) that gives no hint leaves the element's own.
-    if (self->forced)
-    {
-        if (hint(self->forced, x, y, out))
-            return 1;
-    }
-    else
-    {
-        if (x < 0 || x >= self->rightX - self->leftX + 1 || y < 0 || y >= self->bottomY - self->topY + 1)
-            return 0;
-
-        const uint8_t zoneId = self->zoneBuffer[y * self->stride + x];
-        for (ZoneHandler* zone = self->zoneList; zone; zone = zone->next)
-            if (zone->zoneId == zoneId)
-            {
-                if (hint(zone, x, y, out))
-                    return 1;
-                break;
-            }
-    }
-
-    const int index = self->var_24;
-    if (index == 0)
-        return 0;
-
-    auto* const g = globals_;
-    if (index > 0)
-    {
-        out[0] = 2;
-        const int text = g->getValue<int*>(0xDD54F0)[index];
-        std::memcpy(out + 1, &text, sizeof(text));
-        return 1;
-    }
-
-    out[0] = 3;
-    const int callback = static_cast<int>(reinterpret_cast<uintptr_t>(g->getFn<void(void)>(0xB2920)));
-    const int tag = self->uiEventArea->tag;
-    const int zero = 0;
-    std::memcpy(out + 1, &callback, sizeof(callback));
-    std::memcpy(out + 9, &index, sizeof(index));
-    std::memcpy(out + 13, &tag, sizeof(tag));
-    std::memcpy(out + 17, &zero, sizeof(zero));
-    return 1;
+    x -= left;
+    y -= top;
 }
 
 void GameDllHooks::dispatchMouseButtonEvent(const DispatchMouseButtonEventData& data)
 {
     const int mouseX = data.mouseX;
     const int mouseY = data.mouseY;
-
     UiEventArea* const uiEventAreas = data.uiEventAreas;
     auto const writeEventToRingBuffer = data.writeEventToRingBuffer;
 
@@ -5217,19 +4047,31 @@ void GameDllHooks::dispatchMouseButtonEvent(const DispatchMouseButtonEventData& 
         if (GetUIFilter().shouldIgnoreByTag(area->tag))
             continue;
 
-        if (!areaOwnsPoint(uiEventAreas, area, mouseX, mouseY, data.eventTag))
+        int left = area->x;
+        int top = area->y;
+        int right = left + area->width;
+        int bottom = top + area->height;
+
+        bool isInside =
+            mouseX >= left &&
+            mouseY >= top &&
+            mouseX < right &&
+            mouseY < bottom;
+
+        if (!isInside)
             continue;
 
         if (area->flags & data.eventTag)
         {
-            const bool battlefield = area->tag == 'FILD';
-            const int eventX = battlefield ? Zoom::GetState().mapX(mouseX) : mouseX;
-            const int eventY = battlefield ? Zoom::GetState().mapY(mouseY) : mouseY;
+            int x = mouseX;
+            int y = mouseY;
+            areaEventPoint(area->tag, left, top, x, y);
+
             writeEventToRingBuffer(
                 area->tag,
                 data.eventTag,
-                areaLocalX(area, eventX),
-                areaLocalY(area, eventY));
+                x,
+                y);
 
             // Stop propagation
             if (area->flags & UI_STOP_PROPAGATION)
@@ -5252,23 +4094,34 @@ void GameDllHooks::dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data
         if (GetUIFilter().shouldIgnoreByTag(area->tag))
             continue;
 
-        const bool wasInside = areaOwnsPoint(
-            uiEventAreas, area, data.prevMouseX, data.prevMouseY,
-            UI_MOUSE_MOVE | UI_MOUSE_ENTER | UI_MOUSE_LEAVE);
-        const bool isInside = areaOwnsPoint(
-            uiEventAreas, area, data.mouseX, data.mouseY,
-            UI_MOUSE_MOVE | UI_MOUSE_ENTER | UI_MOUSE_LEAVE);
+        int left = area->x;
+        int top = area->y;
+        int right = left + area->width;
+        int bottom = top + area->height;
+
+        bool wasInside =
+            data.prevMouseX >= left &&
+            data.prevMouseY >= top &&
+            data.prevMouseX < right &&
+            data.prevMouseY < bottom;
+
+        bool isInside =
+            data.mouseX >= left &&
+            data.mouseY >= top &&
+            data.mouseX < right &&
+            data.mouseY < bottom;
 
         if (wasInside && !isInside && (area->flags & UI_MOUSE_LEAVE))
         {
-            const bool battlefield = area->tag == 'FILD';
-            const int eventX = battlefield ? Zoom::GetState().mapX(data.mouseX) : data.mouseX;
-            const int eventY = battlefield ? Zoom::GetState().mapY(data.mouseY) : data.mouseY;
+            int x = data.mouseX;
+            int y = data.mouseY;
+            areaEventPoint(area->tag, left, top, x, y);
+
             writeEventToRingBuffer(
                 area->tag,
                 UI_MOUSE_LEAVE,
-                areaLocalX(area, eventX),
-                areaLocalY(area, eventY));
+                x,
+                y);
         }
     }
 
@@ -5284,26 +4137,38 @@ void GameDllHooks::dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data
         if (GetUIFilter().shouldIgnoreByTag(area->tag))
             continue;
 
-        if (!areaOwnsPoint(
-                uiEventAreas, area, data.mouseX, data.mouseY,
-                UI_MOUSE_MOVE | UI_MOUSE_ENTER | UI_MOUSE_LEAVE))
-            continue;
+        int left = area->x;
+        int top = area->y;
+        int right = left + area->width;
+        int bottom = top + area->height;
 
-        const bool wasInside = areaOwnsPoint(
-            uiEventAreas, area, data.prevMouseX, data.prevMouseY,
-            UI_MOUSE_MOVE | UI_MOUSE_ENTER | UI_MOUSE_LEAVE);
+        bool wasInside =
+            data.prevMouseX >= left &&
+            data.prevMouseY >= top &&
+            data.prevMouseX < right &&
+            data.prevMouseY < bottom;
+
+        bool isInside =
+            data.mouseX >= left &&
+            data.mouseY >= top &&
+            data.mouseX < right &&
+            data.mouseY < bottom;
+
+        if (!isInside)
+            continue;
 
         // MouseEnter
         if (!wasInside && (area->flags & UI_MOUSE_ENTER))
         {
-            const bool battlefield = area->tag == 'FILD';
-            const int eventX = battlefield ? Zoom::GetState().mapX(data.mouseX) : data.mouseX;
-            const int eventY = battlefield ? Zoom::GetState().mapY(data.mouseY) : data.mouseY;
+            int x = data.mouseX;
+            int y = data.mouseY;
+            areaEventPoint(area->tag, left, top, x, y);
+
             writeEventToRingBuffer(
                 area->tag,
                 UI_MOUSE_ENTER,
-                areaLocalX(area, eventX),
-                areaLocalY(area, eventY));
+                x,
+                y);
         }
 
         // MouseMove / Hover
@@ -5311,14 +4176,15 @@ void GameDllHooks::dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data
         {
             if (area->flags & UI_MOUSE_MOVE)
             {
-                const bool battlefield = area->tag == 'FILD';
-                const int eventX = battlefield ? Zoom::GetState().mapX(data.mouseX) : data.mouseX;
-                const int eventY = battlefield ? Zoom::GetState().mapY(data.mouseY) : data.mouseY;
+                int x = data.mouseX;
+                int y = data.mouseY;
+                areaEventPoint(area->tag, left, top, x, y);
+
                 writeEventToRingBuffer(
                     area->tag,
                     UI_MOUSE_MOVE,
-                    areaLocalX(area, eventX),
-                    areaLocalY(area, eventY));
+                    x,
+                    y);
             }
 
             if (area->flags & UI_STOP_PROPAGATION)
@@ -5329,51 +4195,22 @@ void GameDllHooks::dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data
     }
 }
 
-bool GameDllHooks::areaOwnsPoint(UiEventArea* areas, UiEventArea* area, int x, int y, int eventTag)
+// Key pressed with Alt to toggle the UI: [Game] UIToggleKey, a letter or digit.
+// Anything else, or no line, keeps the default Alt + Y.
+static int uiToggleKey()
 {
-    const UIScale::Rect r = areaScreenRect(area);
-    if (x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height)
-        return false;
-
-    if (Zoom::GetState().zoomed() && area->tag == 'FILD' &&
-        !Zoom::GetState().battlefieldDragging() &&
-        battlefieldAt(areas, x, y, eventTag) != area)
-        return false;
-
-    return true;
-}
-
-GameDllHooks::UiEventArea* GameDllHooks::battlefieldAt(UiEventArea* areas, int x, int y, int eventTag)
-{
-    UiEventArea* battlefield = nullptr;
-    for (UiEventArea* area = areas; area; area = area->next)
+    static const int key = []
     {
-        if ((area->flags & UI_DISABLED) || GetUIFilter().shouldIgnoreByTag(area->tag))
-            continue;
-
-        const UIScale::Rect r = areaScreenRect(area);
-        if (x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height)
+        const std::string value = GameIni::Read("Game", "UIToggleKey");
+        if (value.size() == 1)
         {
-            if (area->tag != 'FILD')
-            {
-                if (eventTag && !(area->flags & eventTag))
-                    continue;
-                return nullptr;
-            }
-            battlefield = area;
+            const char c = static_cast<char>(toupper(static_cast<unsigned char>(value[0])));
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                return static_cast<int>(c);
         }
-    }
-    return battlefield;
-}
-
-// HS2Engine (an [HS2Engine] section in the ini) or its CustomGameDLL release. Their own
-// behaviour keys on this; any other game dll stays as upstream.
-bool GameDllHooks::hs2EngineGame()
-{
-    char section[4] = { 0 };
-    const std::string ini = GameIni::Path();
-    return DllVersionDetector::GetInstance().IsCustomGameDll() ||
-           (!ini.empty() && GetPrivateProfileSectionA("HS2Engine", section, sizeof(section), ini.c_str()) > 0);
+        return static_cast<int>('Y');
+    }();
+    return key;
 }
 
 int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const DispatchWndMessageData& data)
@@ -5400,34 +4237,7 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
     auto const writeEventToRingBuffer = data.writeEventToRingBuffer;
     auto const multiByteToWideCharOr = data.multiByteToWideCharOr;
 
-    Zoom::State& zoom = Zoom::GetState();
-
-    const auto setMousePosition = [mouseX, mouseY, a4]()
-        {
-            *mouseX = (unsigned short)a4;
-            *mouseY = HIWORD(a4);
-        };
-
-    // HS2Engine (an [HS2Engine] section in the ini) and its CustomGameDLL release steer units
-    // with the keypad, whose keys send the arrow codes with NumLock off: only the real arrow
-    // keys (extended, lParam bit 24) pan then. Any other game dll, as upstream.
-    static const bool hs2Engine = hs2EngineGame();
-    const auto setPanKey = [&zoom, a3, a4](bool pressed)
-        {
-            if (hs2Engine && !(a4 & (1 << 24)))
-                return;
-            switch (a3)
-            {
-            case VK_LEFT:  zoom.setPanDirection(Zoom::State::PanLeft, pressed); break;
-            case VK_RIGHT: zoom.setPanDirection(Zoom::State::PanRight, pressed); break;
-            case VK_UP:    zoom.setPanDirection(Zoom::State::PanUp, pressed); break;
-            case VK_DOWN:  zoom.setPanDirection(Zoom::State::PanDown, pressed); break;
-            default: break;
-            }
-        };
-
-    if (a2 == WM_KILLFOCUS || a2 == WM_CANCELMODE || a2 == WM_CAPTURECHANGED)
-        zoom.cancelInput();
+    static bool altPressed = false;
 
     DWORD tick;
 
@@ -5436,6 +4246,8 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
     {
         tick = *dword_11070710 ? GetTickCount() : data.a3;
 
+        LiveZoom::OnMouseButton(a2, *mouseX, *mouseY);
+
         switch (a2)
         {
         case WM_MOUSEMOVE:
@@ -5443,7 +4255,9 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
             int prevY = *mouseY;
             int prevX = *mouseX;
 
-            setMousePosition();
+            *mouseX = (unsigned short)a4;
+            *mouseY = HIWORD(a4);
+            LiveZoom::OnMouseMove();
 
             dispatchMouseMoveEvent(prevX, prevY, *mouseX, *mouseY);
 
@@ -5454,10 +4268,6 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
 
         case WM_LBUTTONDOWN:
         {
-            zoom.setDragButton(
-                Zoom::State::LeftButton,
-                true,
-                battlefieldAt(data.uiEventAreas, *mouseX, *mouseY) != nullptr);
             dispatchMouseButtonEvent(8);
 
             if (*dword_11070710)
@@ -5483,7 +4293,6 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
 
         case WM_LBUTTONUP:
             dispatchMouseButtonEvent(16);
-            zoom.setDragButton(Zoom::State::LeftButton, false);
             break;
 
         case WM_LBUTTONDBLCLK:
@@ -5492,10 +4301,6 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
 
         case WM_RBUTTONDOWN:
         {
-            zoom.setDragButton(
-                Zoom::State::RightButton,
-                true,
-                battlefieldAt(data.uiEventAreas, *mouseX, *mouseY) != nullptr);
             dispatchMouseButtonEvent(32);
 
             if (*dword_11070710)
@@ -5518,7 +4323,6 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
 
         case WM_RBUTTONUP:
             dispatchMouseButtonEvent(64);
-            zoom.setDragButton(Zoom::State::RightButton, false);
             break;
 
         case WM_RBUTTONDBLCLK:
@@ -5526,38 +4330,12 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
             break;
 
         case WM_MOUSEWHEEL:
-        {
-            if (UiEventArea* area = battlefieldAt(data.uiEventAreas, *mouseX, *mouseY))
-            {
-                zoom.setBattlefield({ area->x, area->y, area->width, area->height });
-                if (zoom.mode() != Zoom::Mode::Off && !zoom.dragging())
-                {
-                    zoom.noteZoomInput(GetTickCount());
-                    zoom.addWheelDelta(GET_WHEEL_DELTA_WPARAM(a3));
-                }
-            }
+            LiveZoom::OnWheel(GET_WHEEL_DELTA_WPARAM(static_cast<WPARAM>(a3)));
             break;
-        }
-
-        case WM_MBUTTONDOWN:
-        {
-            if (!zoom.dragging())
-            {
-                if (UiEventArea* area = battlefieldAt(data.uiEventAreas, *mouseX, *mouseY))
-                {
-                    zoom.setBattlefield({ area->x, area->y, area->width, area->height });
-                    zoom.zoomOutFully();
-                    zoom.noteZoomInput(GetTickCount());
-                }
-            }
-            break;
-        }
 
         default:
             break;
         }
-
-        zoom.setPointer(*mouseX, *mouseY);
     }
 
     // Keyboard
@@ -5568,14 +4346,15 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
         {
-            setPanKey(true);
-
             writeEventToRingBuffer('/KBD', a3 + 256, *mouseX, *mouseY);
             if (data.multiByteToWideCharOr)
                 writeEventToRingBuffer('/UTF', a3 + 0x1000000, *mouseX, *mouseY);
 
-            // Alt+Y toggles the UI
-            if (altOnly() && a3 == 'Y')
+            // Alt + UIToggleKey toggles the UI
+            if (a3 == VK_MENU)
+                altPressed = true;
+
+            if (altPressed && a3 == uiToggleKey())
             {
                 bool newState = !GetUIFilter().isEnabled();
                 GetUIFilter().setEnabled(newState);
@@ -5638,11 +4417,12 @@ int __declspec(noinline) __cdecl     GameDllHooks::dispatchWndMessage(const Disp
         case WM_KEYUP:
         case WM_SYSKEYUP:
         {
-            setPanKey(false);
-
             writeEventToRingBuffer('/KBD', a3 + 512, *mouseX, *mouseY);
             if (data.multiByteToWideCharOr)
                 writeEventToRingBuffer('/UTF', a3 + 0x2000000, *mouseX, *mouseY);
+
+            if (a3 == VK_MENU)
+                altPressed = false;
 
             break;
         }

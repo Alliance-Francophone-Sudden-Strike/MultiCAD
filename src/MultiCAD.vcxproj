@@ -29,7 +29,7 @@
     <TargetName>cadMulti</TargetName>
     <OutDir>$(SolutionDir)\bin\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(SolutionDir)\obj\$(Platform)\$(Configuration)\</IntDir>
-    <IncludePath>$(ProjectDir)core;$(ProjectDir)ui;$(ProjectDir)patcher;$(ProjectDir)profiles;$(ProjectDir)stats;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)core;$(ProjectDir)ui;$(ProjectDir)patcher;$(ProjectDir)profiles;$(ProjectDir)stats;$(IntDir);$(IncludePath)</IncludePath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
     <UseDebugLibraries>true</UseDebugLibraries>
@@ -81,28 +81,37 @@
       <SubSystem>Windows</SubSystem>
       <EnableUAC>false</EnableUAC>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(CoreLibraryDependencies);%(AdditionalDependencies);ddraw.lib;dxguid.lib</AdditionalDependencies>
+      <AdditionalDependencies>$(CoreLibraryDependencies);%(AdditionalDependencies);ddraw.lib;dxguid.lib;d3d11.lib</AdditionalDependencies>
       <AdditionalOptions>/NOIMPLIB %(AdditionalOptions)</AdditionalOptions>
     </Link>
+    <FxCompile>
+      <ShaderModel>4.0</ShaderModel>
+      <EntryPointName>main</EntryPointName>
+      <HeaderFileOutput>$(IntDir)%(Filename).h</HeaderFileOutput>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="core\assets.h" />
     <ClInclude Include="core\AudioHelper.h" />
     <ClInclude Include="core\CursorMapping.h" />
+    <ClInclude Include="core\BinkVideo.h" />
     <ClInclude Include="core\cad.h" />
+    <ClInclude Include="core\CrashDump.h" />
     <ClInclude Include="core\GameIni.h" />
+    <ClInclude Include="core\Log.h" />
     <ClInclude Include="core\ModInfo.h" />
-    <ClInclude Include="core\PanelScale.h" />
-    <ClInclude Include="core\Parallel.h" />
     <ClInclude Include="core\pch.h" />
     <ClInclude Include="core\renderer.h" />
     <ClInclude Include="core\resource.h" />
+    <ClInclude Include="core\ScaledPresenter.h" />
+    <ClInclude Include="core\ZoomScaler.h" />
     <ClInclude Include="core\ScreenConfig.h" />
     <ClInclude Include="core\types.h" />
     <ClInclude Include="core\util.h" />
     <ClInclude Include="core\version.h" />
-    <ClInclude Include="core\Zoom.h" />
     <ClInclude Include="patcher\CodePatcher.h" />
+    <ClInclude Include="patcher\CodeEdit.h" />
     <ClInclude Include="patcher\ImportHooks.h" />
     <ClInclude Include="patcher\DllHooksBase.h" />
     <ClInclude Include="patcher\DllMonitor.h" />
@@ -110,6 +119,18 @@
     <ClInclude Include="patcher\GameModuleNames.h" />
     <ClInclude Include="patcher\GameDllHooks.h" />
     <ClInclude Include="patcher\GameGlobals.h" />
+    <ClInclude Include="patcher\PlayerColours.h" />
+    <ClInclude Include="patcher\ViewPacing.h" />
+    <ClInclude Include="patcher\AutoSave.h" />
+    <ClInclude Include="patcher\LiveZoom.h" />
+    <ClInclude Include="patcher\ZoomLayouts.h" />
+    <ClInclude Include="patcher\LoadingNames.h" />
+    <ClInclude Include="patcher\LoadingPause.h" />
+    <ClInclude Include="patcher\SaveMessage.h" />
+    <ClInclude Include="patcher\SaveNames.h" />
+    <ClInclude Include="patcher\SavedSeats.h" />
+    <ClInclude Include="patcher\RouterSearch.h" />
+    <ClInclude Include="patcher\LeavePause.h" />
     <ClInclude Include="patcher\LdrNotification.h" />
     <ClInclude Include="patcher\MemoryRelocator.h" />
     <ClInclude Include="patcher\MenuDllHooks.h" />
@@ -121,11 +142,13 @@
     <ClInclude Include="profiles\ProfileFactory.h" />
     <ClInclude Include="profiles\Profiles.h" />
     <ClInclude Include="profiles\ProfileSpecs.h" />
+    <ClInclude Include="profiles\FeatureSpecs.h" />
     <ClInclude Include="stats\MapFile.h" />
     <ClInclude Include="stats\MatchStats.h" />
     <ClInclude Include="stats\OutcomeHook.h" />
     <ClInclude Include="stats\MatchStatsReader.h" />
     <ClInclude Include="stats\StatsReporter.h" />
+    <ClInclude Include="stats\LobbyNotifier.h" />
     <ClInclude Include="ui\UIFilter.h" />
     <ClInclude Include="ui\ResolutionDialog.h" />
     <ClInclude Include="ui\ResolutionVerifier.h" />
@@ -134,26 +157,50 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="core\cad.cpp" />
+    <ClCompile Include="core\CrashDump.cpp" />
     <ClCompile Include="core\GameIni.cpp" />
+    <ClCompile Include="core\Log.cpp" />
     <ClCompile Include="core\pch.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
-    <ClCompile Include="core\Parallel.cpp" />
     <ClCompile Include="core\renderer.cpp" />
+    <ClCompile Include="core\ScaledPresenter.cpp" />
+    <ClCompile Include="core\ZoomScaler.cpp" />
     <ClCompile Include="core\ScreenConfig.cpp" />
     <ClCompile Include="core\util.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="patcher\DllMonitor.cpp" />
     <ClCompile Include="patcher\DllVersionDetector.cpp" />
     <ClCompile Include="patcher\GameDllHooks.cpp" />
+    <ClCompile Include="patcher\ViewPacing.cpp" />
+    <ClCompile Include="patcher\AutoSave.cpp" />
+    <ClCompile Include="patcher\LiveZoom.cpp" />
+    <ClCompile Include="patcher\LoadingNames.cpp" />
+    <ClCompile Include="patcher\LoadingPause.cpp" />
+    <ClCompile Include="patcher\SaveMessage.cpp" />
+    <ClCompile Include="patcher\SaveNames.cpp" />
+    <ClCompile Include="patcher\SavedSeats.cpp" />
+    <ClCompile Include="patcher\RouterSearch.cpp" />
+    <ClCompile Include="patcher\LeavePause.cpp" />
     <ClCompile Include="patcher\MenuDllHooks.cpp" />
     <ClCompile Include="patcher\PatchInstallers.cpp" />
     <ClCompile Include="stats\MatchStatsReader.cpp" />
     <ClCompile Include="stats\OutcomeHook.cpp" />
     <ClCompile Include="stats\StatsReporter.cpp" />
+    <ClCompile Include="stats\LobbyNotifier.cpp" />
     <ClCompile Include="ui\UIFilter.cpp" />
     <ClCompile Include="ui\ResolutionDialog.cpp" />
     <ClCompile Include="ui\ResolutionVerifier.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <FxCompile Include="core\ScaledPresentPS.hlsl">
+      <ShaderType>Pixel</ShaderType>
+      <VariableName>g_scaledPresentPS</VariableName>
+    </FxCompile>
+    <FxCompile Include="core\ScaledPresentVS.hlsl">
+      <ShaderType>Vertex</ShaderType>
+      <VariableName>g_scaledPresentVS</VariableName>
+    </FxCompile>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="MultiCAD.rc" />

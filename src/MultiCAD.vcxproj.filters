@@ -45,6 +45,9 @@
     <ClInclude Include="profiles\ProfileSpecs.h">
       <Filter>Header Files\Profiles</Filter>
     </ClInclude>
+    <ClInclude Include="profiles\FeatureSpecs.h">
+      <Filter>Header Files\Profiles</Filter>
+    </ClInclude>
     <ClInclude Include="core\util.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
@@ -57,16 +60,16 @@
     <ClInclude Include="core\cad.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
+    <ClInclude Include="core\CrashDump.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
     <ClInclude Include="core\GameIni.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
+    <ClInclude Include="core\Log.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
     <ClInclude Include="core\ModInfo.h">
-      <Filter>Header Files\Core</Filter>
-    </ClInclude>
-    <ClInclude Include="core\PanelScale.h">
-      <Filter>Header Files\Core</Filter>
-    </ClInclude>
-    <ClInclude Include="core\Parallel.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="core\CursorMapping.h">
@@ -78,6 +81,12 @@
     <ClInclude Include="core\renderer.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
+    <ClInclude Include="core\ScaledPresenter.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\ZoomScaler.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
     <ClInclude Include="core\resource.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
@@ -85,9 +94,6 @@
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="core\types.h">
-      <Filter>Header Files\Core</Filter>
-    </ClInclude>
-    <ClInclude Include="core\Zoom.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="ui\UIFilter.h">
@@ -109,6 +115,9 @@
       <Filter>Header Files\Stats</Filter>
     </ClInclude>
     <ClInclude Include="stats\StatsReporter.h">
+      <Filter>Header Files\Stats</Filter>
+    </ClInclude>
+    <ClInclude Include="stats\LobbyNotifier.h">
       <Filter>Header Files\Stats</Filter>
     </ClInclude>
     <ClInclude Include="ui\SplashConfig.h">
@@ -135,6 +144,9 @@
     <ClInclude Include="patcher\ImportHooks.h">
       <Filter>Header Files\Patcher</Filter>
     </ClInclude>
+    <ClInclude Include="patcher\CodeEdit.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
     <ClInclude Include="patcher\DllHooksBase.h">
       <Filter>Header Files\Patcher</Filter>
     </ClInclude>
@@ -147,7 +159,43 @@
     <ClInclude Include="patcher\GameDllHooks.h">
       <Filter>Header Files\Patcher</Filter>
     </ClInclude>
+    <ClInclude Include="patcher\ViewPacing.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\AutoSave.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\LiveZoom.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\ZoomLayouts.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\LoadingNames.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\LoadingPause.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\SaveMessage.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\SaveNames.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\SavedSeats.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\RouterSearch.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\LeavePause.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
     <ClInclude Include="patcher\GameGlobals.h">
+      <Filter>Header Files\Patcher</Filter>
+    </ClInclude>
+    <ClInclude Include="patcher\PlayerColours.h">
       <Filter>Header Files\Patcher</Filter>
     </ClInclude>
     <ClInclude Include="patcher\LdrNotification.h">
@@ -182,7 +230,13 @@
     <ClCompile Include="main.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="core\CrashDump.cpp">
+      <Filter>Source Files\Core</Filter>
+    </ClCompile>
     <ClCompile Include="core\GameIni.cpp">
+      <Filter>Source Files\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\Log.cpp">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
     <ClCompile Include="core\ScreenConfig.cpp">
@@ -197,10 +251,13 @@
     <ClCompile Include="core\pch.cpp">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
-    <ClCompile Include="core\Parallel.cpp">
+    <ClCompile Include="core\renderer.cpp">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
-    <ClCompile Include="core\renderer.cpp">
+    <ClCompile Include="core\ScaledPresenter.cpp">
+      <Filter>Source Files\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\ZoomScaler.cpp">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
     <ClCompile Include="stats\OutcomeHook.cpp">
@@ -210,6 +267,9 @@
       <Filter>Source Files\Stats</Filter>
     </ClCompile>
     <ClCompile Include="stats\StatsReporter.cpp">
+      <Filter>Source Files\Stats</Filter>
+    </ClCompile>
+    <ClCompile Include="stats\LobbyNotifier.cpp">
       <Filter>Source Files\Stats</Filter>
     </ClCompile>
     <ClCompile Include="ui\UIFilter.cpp">
@@ -227,6 +287,36 @@
     <ClCompile Include="patcher\DllVersionDetector.cpp">
       <Filter>Source Files\Patcher</Filter>
     </ClCompile>
+    <ClCompile Include="patcher\ViewPacing.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\AutoSave.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\LiveZoom.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\LoadingNames.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\LoadingPause.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\SaveMessage.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\SaveNames.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\SavedSeats.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\RouterSearch.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
+    <ClCompile Include="patcher\LeavePause.cpp">
+      <Filter>Source Files\Patcher</Filter>
+    </ClCompile>
     <ClCompile Include="patcher\GameDllHooks.cpp">
       <Filter>Source Files\Patcher</Filter>
     </ClCompile>
@@ -236,6 +326,14 @@
     <ClCompile Include="patcher\PatchInstallers.cpp">
       <Filter>Source Files\Patcher</Filter>
     </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <FxCompile Include="core\ScaledPresentPS.hlsl">
+      <Filter>Source Files\Core</Filter>
+    </FxCompile>
+    <FxCompile Include="core\ScaledPresentVS.hlsl">
+      <Filter>Source Files\Core</Filter>
+    </FxCompile>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="MultiCAD.rc">

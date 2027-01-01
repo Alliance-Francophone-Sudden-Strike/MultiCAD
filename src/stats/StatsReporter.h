@@ -14,8 +14,9 @@ namespace Stats
     constexpr size_t kMaxNameLength = 64;
     constexpr size_t kMaxBodyBytes  = 64 * 1024;
 
-    // The map is named only by the .smm the menu opened last (see MapFile.h).
-    // Taken when the game dll loads, before the next match can open another.
+    // The map is named only by the .smm the menu opened last (see MapFile.h), or by
+    // the name of the save being resumed, if MultiCAD made it. Taken when the game dll
+    // loads, before the next match can open another.
     void CaptureMapName();
     std::string MapName();
 
@@ -47,4 +48,26 @@ namespace Stats
     // Submit fills these in when the caller left them empty.
     std::string CurrentUtcTimestamp();
     std::string DetectModName();
+
+    // Shared with the lobby notices (LobbyNotifier.h), which use the same
+    // transport but neither the spool nor the retry: a late lobby notice is a
+    // wrong one.
+
+    // [Game] `key`, trimmed - WinHttpCrackUrl rejects a trailing space.
+    std::string ReadUrlSetting(const char* key);
+
+    // Text out of the game. The menus since 1.2 hold what a player types as UTF-8; 1.0
+    // holds it in the local code page, as file names are. Like the menus, this takes
+    // text as UTF-8 only if all of it is valid.
+    std::wstring WideText(const std::string& text);
+
+    // Quoted JSON strings, cut at `maxLength` bytes of UTF-8 on a character boundary.
+    std::string JsonText(const std::string& text, size_t maxLength);
+    std::string JsonUtf8(const std::string& utf8, size_t maxLength);
+
+    // A random v4 UUID, empty if the system RNG fails.
+    std::string RandomUuid();
+
+    // One attempt, blocking, no spool. True on a 2xx.
+    bool PostOnce(const std::string& url, const std::string& body);
 }

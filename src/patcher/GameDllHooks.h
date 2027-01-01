@@ -2,9 +2,6 @@
 
 #include "types.h"
 #include "cad.h"
-#include "UIScale.h"
-#include "renderer.h"
-#include "Zoom.h"
 #include "DllHooksBase.h"
 
 #include <vector>
@@ -52,23 +49,6 @@ struct UiAddresses
     uintptr_t fnBlendMainWithWarFog;
     uintptr_t fnGetFirstDecorUi;
     uintptr_t fnGetNextDecorUi;
-
-    // zoom
-    uintptr_t cameraX;
-    uintptr_t cameraY;
-    uintptr_t cursorRedrawFlag;
-    uintptr_t cursorSavedX;
-    uintptr_t cursorSavedY;
-    uintptr_t cursorSavedWidth;
-    uintptr_t cursorSavedHeight;
-    uintptr_t cursorSavedPixels;
-    uintptr_t fnRenderWorld;
-    uintptr_t fnMoveCamera;
-    uintptr_t fnUpdateEntitiesUnderMouse;
-    uintptr_t hoverMouseX;
-    uintptr_t hoverMouseY;
-    uintptr_t fnUpdateBattlefieldHover;
-    uintptr_t fnCalculateCursorType;
 };
 
 template<>
@@ -267,23 +247,7 @@ struct UiTraits<GameVersion::SS_GOLD_EN>
         0x384474,
         0x6AEA0,
         0x564F0,
-        0x56530,
-
-        0x37E924,
-        0x37E920,
-        0x382FF8,
-        0x382FE8,
-        0x382FEC,
-        0x382FF0,
-        0x382FF4,
-        0x380FE8,
-        0x6D7C0,
-        0x6F740,
-        0x0,
-        0x383078,
-        0x383074,
-        0x6A780,
-        0x6AB10
+        0x56530
     };
 };
 
@@ -363,23 +327,7 @@ struct UiTraits<GameVersion::SS_GOLD_HD_1_2_INT>
         0x384474,
         0x6AEA0,
         0x564F0,
-        0x56530,
-
-        0x37E924,
-        0x37E920,
-        0x382FF8,
-        0x382FE8,
-        0x382FEC,
-        0x382FF0,
-        0x382FF4,
-        0x380FE8,
-        0x6D7C0,
-        0x6F740,
-        0x0,
-        0x383078,
-        0x383074,
-        0x6A780,
-        0x6AB10
+        0x56530
     };
 };
 
@@ -419,23 +367,7 @@ struct UiTraits<GameVersion::SS_2>
         0x106F6E4,
         0x982B0,
         0x79B10,
-        0x79B60,
-
-        0x106A134,
-        0x106A130,
-        0x106E860,
-        0x106E850,
-        0x106E854,
-        0x106E858,
-        0x106E85C,
-        0x106C848,
-        0x9B120,
-        0x9D3D0,
-        0x55FF0,
-        0x106E900,
-        0x106E8FC,
-        0x97AA0,
-        0x97ED0
+        0x79B60
     };
 };
 
@@ -475,23 +407,7 @@ struct UiTraits<GameVersion::SS_RW_V2_3>
         0x10AEABC,
         0x95490,
         0x790A0,
-        0x790F0,
-
-        0x10A950C,
-        0x10A9508,
-        0x10ADC38,
-        0x10ADC28,
-        0x10ADC2C,
-        0x10ADC30,
-        0x10ADC34,
-        0x10ABC20,
-        0x98290,
-        0x9A4A0,
-        0x55FF0,
-        0x10ADCD8,
-        0x10ADCD4,
-        0x94D90,
-        0x95150
+        0x790F0
     };
 };
 
@@ -531,23 +447,7 @@ struct UiTraits<GameVersion::SS_RW_V2_4>
         0x10AEABC,
         0x95490,
         0x790A0,
-        0x790F0,
-
-        0x10A950C,
-        0x10A9508,
-        0x10ADC38,
-        0x10ADC28,
-        0x10ADC2C,
-        0x10ADC30,
-        0x10ADC34,
-        0x10ABC20,
-        0x98290,
-        0x9A4A0,
-        0x55FF0,
-        0x10ADCD8,
-        0x10ADCD4,
-        0x94D90,
-        0x95150
+        0x790F0
     };
 };
 
@@ -587,23 +487,7 @@ struct UiTraits<GameVersion::SS_BLACK_GOLD>
         0x109EC6C,
         0x95460,
         0x79080,
-        0x790D0,
-
-        0x10996BC,
-        0x10996B8,
-        0x109DDE8,
-        0x109DDD8,
-        0x109DDDC,
-        0x109DDE0,
-        0x109DDE4,
-        0x109BDD0,
-        0x98260,
-        0x9A470,
-        0x0,
-        0x109DE88,
-        0x109DE84,
-        0x94D60,
-        0x95120
+        0x790D0
     };
 };
 
@@ -632,28 +516,54 @@ constexpr bool ValidateUiTraits()
         A.screenWidth;
 }
 
-template<GameVersion V>
-constexpr bool ValidateZoomTraits()
-{
-    constexpr auto& A = UiTraits<V>::addresses;
+template<GameVersion Version>
+struct DrawListTraits;
 
-    return
-        ValidateUiTraits<V>() &&
-        A.cameraX &&
-        A.cameraY &&
-        A.cursorRedrawFlag &&
-        A.cursorSavedX &&
-        A.cursorSavedY &&
-        A.cursorSavedWidth &&
-        A.cursorSavedHeight &&
-        A.cursorSavedPixels &&
-        A.fnRenderWorld &&
-        A.fnMoveCamera &&
-        A.hoverMouseX &&
-        A.hoverMouseY &&
-        A.fnUpdateBattlefieldHover &&
-        A.fnCalculateCursorType;
-}
+struct DrawListAddresses
+{
+    uintptr_t drawHeads;    // int[8]: first node of each layer's draw list
+    uintptr_t nodes;        // 8192 records of 20 bytes
+    uintptr_t fnInsert;     // inserts a record into the layer's pending list
+    uintptr_t screenRect;   // int left, top, right, bottom
+    uintptr_t scrollX;
+    uintptr_t scrollY;
+    uintptr_t dirtyGrid;
+};
+
+//                                                                                    drawHeads  nodes      fnInsert  screenRect scrollX    scrollY    dirtyGrid
+template<> struct DrawListTraits<GameVersion::SS_V1_0>            { static constexpr DrawListAddresses addresses{ 0x368840,  0x340820,  0x60B60,  0x368868,  0x36C024,  0x36C020,  0x33EE20  }; };
+template<> struct DrawListTraits<GameVersion::SS_HD_V1_1_RU>      { static constexpr DrawListAddresses addresses{ 0x368840,  0x340820,  0x60B60,  0x368868,  0x36C024,  0x36C020,  0x39A000  }; };
+template<> struct DrawListTraits<GameVersion::SS_V1_2>            { static constexpr DrawListAddresses addresses{ 0x37B198,  0x353178,  0x6F5A0,  0x37B1C0,  0x37E97C,  0x37E978,  0x351778  }; };
+template<> struct DrawListTraits<GameVersion::SS_GOLD_DE>         { static constexpr DrawListAddresses addresses{ 0x37B100,  0x3530E0,  0x6F730,  0x37B128,  0x37E8E4,  0x37E8E0,  0x3516E0  }; };
+template<> struct DrawListTraits<GameVersion::SS_GOLD_EN>         { static constexpr DrawListAddresses addresses{ 0x37B148,  0x353128,  0x6CE60,  0x37B16C,  0x37E924,  0x37E920,  0x351728  }; };
+template<> struct DrawListTraits<GameVersion::SS_GOLD_FR>         { static constexpr DrawListAddresses addresses{ 0x37F120,  0x357100,  0x6F740,  0x37F148,  0x382904,  0x382900,  0x355700  }; };
+template<> struct DrawListTraits<GameVersion::SS_GOLD_HD_1_2_INT> { static constexpr DrawListAddresses addresses{ 0x37B148,  0x353128,  0x6CE60,  0x37B16C,  0x37E924,  0x37E920,  0x3AD000  }; };
+template<> struct DrawListTraits<GameVersion::SS_2>               { static constexpr DrawListAddresses addresses{ 0x1066950, 0x103E930, 0x9A750,  0x1066978, 0x106A134, 0x106A130, 0x103CF10 }; };
+template<> struct DrawListTraits<GameVersion::SS_RW_V2_3>         { static constexpr DrawListAddresses addresses{ 0x10A5D28, 0x107DD08, 0x97950,  0x10A5D50, 0x10A950C, 0x10A9508, 0x107C2E8 }; };
+template<> struct DrawListTraits<GameVersion::SS_RW_V2_4>         { static constexpr DrawListAddresses addresses{ 0x10A5D28, 0x107DD08, 0x97950,  0x10A5D50, 0x10A950C, 0x10A9508, 0x107C2E8 }; };
+template<> struct DrawListTraits<GameVersion::SS_BLACK_GOLD>      { static constexpr DrawListAddresses addresses{ 0x1095ED8, 0x106DEB8, 0x97920,  0x1095F00, 0x10996BC, 0x10996B8, 0x106C498 }; };
+
+template<GameVersion Version>
+struct PlayerPaletteTraits;
+
+struct PlayerPaletteAddresses
+{
+    uintptr_t userPalette;      // user.pl, 256 RGB565 entries
+    uintptr_t playerColours;    // RGB565 of player 0, one every 0xB5-byte player record
+};
+
+//                                                                                                userPalette playerColours
+template<> struct PlayerPaletteTraits<GameVersion::SS_V1_0>            { static constexpr PlayerPaletteAddresses addresses{ 0x370BA0,  0x1E8CB9 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_HD_V1_1_RU>      { static constexpr PlayerPaletteAddresses addresses{ 0x370BA0,  0x1E8CB9 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_V1_2>            { static constexpr PlayerPaletteAddresses addresses{ 0x383F20,  0x1FB451 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_GOLD_DE>         { static constexpr PlayerPaletteAddresses addresses{ 0x383E90,  0x1FB3E9 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_GOLD_EN>         { static constexpr PlayerPaletteAddresses addresses{ 0x383EC0,  0x1FB421 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_GOLD_FR>         { static constexpr PlayerPaletteAddresses addresses{ 0x387EB0,  0x1FF409 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_GOLD_HD_1_2_INT> { static constexpr PlayerPaletteAddresses addresses{ 0x383EC0,  0x1FB421 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_2>               { static constexpr PlayerPaletteAddresses addresses{ 0x106F26C, 0x892FD1 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_RW_V2_3>         { static constexpr PlayerPaletteAddresses addresses{ 0x10AE644, 0x8C2269 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_RW_V2_4>         { static constexpr PlayerPaletteAddresses addresses{ 0x10AE644, 0x8C2269 }; };
+template<> struct PlayerPaletteTraits<GameVersion::SS_BLACK_GOLD>      { static constexpr PlayerPaletteAddresses addresses{ 0x109E7F4, 0x8C2419 }; };
 
 
 constexpr uint32_t kRowStrideOldDwordSize = 0x10;
@@ -1094,11 +1004,11 @@ private:
     {
         bool var_060;
         bool isMapLoaded;
-        int screenSurfaceWidth;
-        int screenSurfaceHeight;
+        int viewWidth;      // Also read by the game's click handler
+        int viewHeight;
         int verticalCenterMargin;
         bool var_06E;
-        uint8_t* srcBuf;
+        uint8_t* srcBuf;    // viewWidth x viewHeight RGB picture, rows bottom-up
     };
 #pragma pack(pop)
 
@@ -1130,24 +1040,15 @@ private:
     struct DrawDecorUiElementData
     {
         UIRenderElement* uiRenderElem;
-        UiElementBase* uiElement;
         int* closedAreaGameDataArray;
         uintptr_t cadPtr;
 
         int surfaceHeight;
         int surfaceWidth;
-        int cameraX;
-        int cameraY;
 
         void(__stdcall* blendMainWithWarFog)();
         int(__thiscall* getFirstDecorUi)(int*, GameData2*);
         int(__thiscall* getNextDecorUi)(int*, GameData2*);
-        int* cursorRedrawFlag;
-        int* cursorSavedX;
-        int* cursorSavedY;
-        int* cursorSavedWidth;
-        int* cursorSavedHeight;
-        Pixel* cursorSavedPixels;
     };
 
     struct AddUiElementData
@@ -1207,7 +1108,6 @@ private:
 
         int screenHeight;
         int screenWidth;
-        UiEventArea* uiEventAreas;
 
         int(__cdecl* addUiEventArea)(UiEventArea*);
         int(__cdecl* removeUiEventAreaSafe)(UiEventArea*);
@@ -1330,14 +1230,6 @@ private:
 #pragma endregion Common_Function_Structs
 
 public:
-    static void configureWorldIsolation(GameVersion version);
-    static bool hs2EngineGame();
-    static void shutdown()
-    {
-        configureWorldIsolation(GameVersion::UNKNOWN);
-        DllHooksBase<GameTag>::shutdown();
-    }
-
     static int  __declspec(noinline) __fastcall sub_1001D240(GameData5* self, void* /*dummy*/, int** a2);
     static void __declspec(noinline) __fastcall sub_10030E80(uint16_t* self, void* /*dummy*/, uint32_t object);
     static void __declspec(noinline) __fastcall sub_10031A40(uint16_t* self, void* /*dummy*/, uint32_t object);
@@ -1359,13 +1251,6 @@ public:
     static void __declspec(noinline) __stdcall  sub_1005C170_de();
     static void __declspec(noinline) __stdcall  sub_1005C170_fr();
     template<GameVersion V>
-    static void __declspec(noinline) __cdecl    moveCameraAtZoom_ver(int dx, int dy)
-    {
-        static_assert(ValidateZoomTraits<V>(), "One or more zoom UiTraits addresses are zero");
-        Zoom::GetState().scaleCameraMovement(dx, dy, framePeriodUs());
-        globals_->getFn<void(__cdecl)(int, int)>(UiTraits<V>::addresses.fnMoveCamera)(dx, dy);
-    }
-    template<GameVersion V>
     static void __declspec(noinline) __stdcall  drawDecorUiElements_ver()
     {
         static_assert(HasUiTraits<V>::value, "UiTraits specialization missing");
@@ -1377,88 +1262,18 @@ public:
         DrawDecorUiElementData data
         {
             g->getValue<UIRenderElement*>(A.pointedUiElem + 0xC),
-            g->getValue<UiElementBase*>(A.pointedUiElem + 0x8),
             g->getPtr<int>(A.closedAreaGameDataArray),
             g->getValue<uintptr_t>(A.cadPtr),
 
             g->getValue<int>(A.pointedUiElem + 0x14),
             g->getValue<int>(A.pointedUiElem + 0x18),
-            A.cameraX ? g->getValue<int>(A.cameraX) : 0,
-            A.cameraY ? g->getValue<int>(A.cameraY) : 0,
 
             g->getFn<void(__stdcall)()>(A.fnBlendMainWithWarFog),
             g->getFn<int(__thiscall)(int*, GameData2*)>(A.fnGetFirstDecorUi),
             g->getFn<int(__thiscall)(int*, GameData2*)>(A.fnGetNextDecorUi),
-            A.cursorRedrawFlag ? g->getPtr<int>(A.cursorRedrawFlag) : nullptr,
-            A.cursorSavedX ? g->getPtr<int>(A.cursorSavedX) : nullptr,
-            A.cursorSavedY ? g->getPtr<int>(A.cursorSavedY) : nullptr,
-            A.cursorSavedWidth ? g->getPtr<int>(A.cursorSavedWidth) : nullptr,
-            A.cursorSavedHeight ? g->getPtr<int>(A.cursorSavedHeight) : nullptr,
-            A.cursorSavedPixels ? g->getPtr<Pixel>(A.cursorSavedPixels) : nullptr,
         };
 
         drawDecorUiElements(data);
-    }
-    template<GameVersion V>
-    static void __declspec(noinline) __cdecl renderWorldAtZoom_ver()
-    {
-        static_assert(ValidateZoomTraits<V>(), "One or more zoom UiTraits addresses are zero");
-        auto* const g = globals_;
-        constexpr auto& A = UiTraits<V>::addresses;
-        const LONGLONG stats = frameStatsStart();
-        withBattlefieldMouseCoordinates(
-            g->getPtr<int>(A.mouseX),
-            g->getPtr<int>(A.mouseY),
-            g->getValue<UiEventArea*>(A.uiEventAreas),
-            g->getFn<void(__cdecl)()>(A.fnRenderWorld));
-        frameStatsAdd(FRAME_STATS_WORLD, stats);
-    }
-    template<GameVersion V>
-    static void __declspec(noinline) __stdcall prepareUiElements_ver()
-    {
-        static_assert(ValidateZoomTraits<V>(), "One or more zoom UiTraits addresses are zero");
-        auto* const g = globals_;
-        prepareUiElements(g->getValue<UiElementBase*>(UiTraits<V>::addresses.pointedUiElem + 0x8));
-    }
-    template<GameVersion V>
-    static void __declspec(noinline) __cdecl updateEntitiesUnderMouse_ver()
-    {
-        static_assert(ValidateZoomTraits<V>(), "One or more zoom UiTraits addresses are zero");
-        static_assert(UiTraits<V>::addresses.fnUpdateEntitiesUnderMouse != 0,
-            "UiTraits::fnUpdateEntitiesUnderMouse is zero for this version");
-        auto* const g = globals_;
-        constexpr auto& A = UiTraits<V>::addresses;
-        withBattlefieldMouseCoordinates(
-            g->getPtr<int>(A.mouseX),
-            g->getPtr<int>(A.mouseY),
-            g->getValue<UiEventArea*>(A.uiEventAreas),
-            g->getFn<void(__cdecl)()>(A.fnUpdateEntitiesUnderMouse));
-    }
-    template<GameVersion V>
-    static void __declspec(noinline) __cdecl updateBattlefieldHover_ver(int active)
-    {
-        static_assert(ValidateZoomTraits<V>(), "One or more zoom UiTraits addresses are zero");
-        auto* const g = globals_;
-        constexpr auto& A = UiTraits<V>::addresses;
-        updateBattlefieldHover(
-            g->getPtr<int>(A.hoverMouseX),
-            g->getPtr<int>(A.hoverMouseY),
-            g->getValue<UiEventArea*>(A.uiEventAreas),
-            active,
-            g->getFn<void(__cdecl)(int)>(A.fnUpdateBattlefieldHover));
-    }
-    template<GameVersion V>
-    static void __declspec(noinline) __cdecl calculateCursorTypeAtZoom_ver(int x, int y, int* result)
-    {
-        static_assert(ValidateZoomTraits<V>(), "One or more zoom UiTraits addresses are zero");
-        auto* const g = globals_;
-        constexpr auto& A = UiTraits<V>::addresses;
-        calculateCursorTypeAtZoom(
-            x,
-            y,
-            result,
-            g->getValue<UiEventArea*>(A.uiEventAreas),
-            g->getFn<void(__cdecl)(int, int, int*)>(A.fnCalculateCursorType));
     }
     static void __declspec(noinline) __stdcall  sub_1006AEA0();
     static void __declspec(noinline) __stdcall  sub_1006AEA0_hd();
@@ -1486,8 +1301,6 @@ public:
     static void __declspec(noinline) __cdecl    sub_10099E01(void* mem);
     static void __declspec(noinline) __cdecl    sub_10099E01_de(void* mem);
     static void __declspec(noinline) __cdecl    sub_10099E01_fr(void* mem);
-    static void __declspec(noinline) __fastcall drawMinimapViewportRect(
-        UiElementBase* self, void* /*dummy*/, int x, int y, int width, int height, int color);
 
     // These methods are related to strategic map view and exist only in SS2 and SS:RW
     // Fixes strategic map loading from mis_mini file
@@ -1512,6 +1325,20 @@ public:
     // Writes the PrintScreen .tga screenshot. The original converts each row in a 1024 pixel stack buffer,
     // which overflows at wider resolutions. Exists in SS2, SS:RW and Black Gold
     static void __declspec(noinline) __cdecl    writeScreenshotTga(GameFile* file);
+
+    // Skips redrawing unchanged objects while scrolling (sub_1006D6E0 in SS Gold en)
+    template<GameVersion V>
+    static int  __declspec(noinline) __cdecl    addDrawListRecord_ver(int layer, const uint8_t* record)
+    {
+        return addDrawListRecord(DrawListTraits<V>::addresses, layer, record);
+    }
+
+    // Generates the interface palette "!gen!": user.pl with the player colours in slots 0x40..0x4C
+    template<GameVersion V>
+    static int  __declspec(noinline) __cdecl    buildPlayerPalette_ver(const char* /*args*/, Pixel* palette, int /*size*/)
+    {
+        return buildPlayerPalette(PlayerPaletteTraits<V>::addresses, palette);
+    }
 
     // Template functions to disable/enable in-game UI
     template<GameVersion V>
@@ -1571,7 +1398,6 @@ public:
         calculateClosedArea(self, data);
     }
     static int  __declspec(noinline) __fastcall calculateCursorType(UiElementBase* self, void* /*dummy*/, int x, int y, int* a4);
-    static int  __declspec(noinline) __fastcall getUiHint(UiElementBase* self, void* /*dummy*/, int x, int y, char* out);
     template<GameVersion V>
     static void __declspec(noinline) __cdecl    dispatchMouseButtonEvent_ver(int eventTag)
     {
@@ -1635,7 +1461,6 @@ public:
             A.fnMultiByteToWideCharOr != 0 ? g->getFn<int(__cdecl)(int)>(A.fnMultiByteToWideCharOr) : 0,
             g->getValue<int>(A.screenHeight),
             g->getValue<int>(A.screenWidth),
-            g->getValue<UiEventArea*>(A.uiEventAreas),
             g->getFn<int(__cdecl)(UiEventArea*)>(A.fnAddUiEventArea),
             g->getFn<int(__cdecl)(UiEventArea*)>(A.fnRemoveUiEventAreaSafe),
             g->getFn<void(__cdecl)(UiElementBase*, int)>(A.fnAddUiElement),
@@ -1646,34 +1471,7 @@ public:
         return dispatchWndMessage(data);
     }
 private:
-    static bool screenCoveredByUi(UiElementBase* ui, int width, int height);
-    static UiElementBase* realScreenCover(UiElementBase* ui, int width, int height);
-    static bool isScreenCover(const UiElementBase* ui, int width, int height);
-    static void putOverCover(UiElementBase* cover, int left, int top, int right, int bottom);
-
-    static bool KnownIsolationDecor(const UIRenderElement* element);
-    static bool KnownIsolationUi(const UiElementBase* element);
-    // [Game] UIScale (HS_2 profile): the engine lays the UI out on a smaller logical screen,
-    // mapped here to the real one (UIScale.h). Elements and event areas of the battlefield,
-    // the strategic map and MultiCAD's own panels keep the real screen.
-    static bool uiScaled(const UiElementBase* self);
-    static void mapUiPoint(const UiElementBase* self, int& x, int& y);
-    static UIScale::Rect scaledUiRect(const UiElementBase* self);
-    static UIScale::Rect areaScreenRect(const UiEventArea* area);
-    static int areaLocalX(const UiEventArea* area, int x);
-    static int areaLocalY(const UiEventArea* area, int y);
-    static bool blitScaledUiElement(const UiElementBase* ui, const DrawDecorUiElementData* data = nullptr, bool* wroteCursor = nullptr);
-    static void drawScaledUiElements(const DrawDecorUiElementData& data, UiElementBase* cover);
-    static bool composeScaledDecor(const DrawDecorUiElementData& data, UiElementBase* cover, Zoom::Rect& gone);
-    static void drawScaledDecor(const DrawDecorUiElementData& data);
-    static bool invalidateOnUiListChange(const DrawDecorUiElementData& data, UiElementBase* cover);
-
-    static void prepareUiElements(UiElementBase* ui);
-    static void withBattlefieldMouseCoordinates(int* mouseX, int* mouseY, UiEventArea* areas, void(__cdecl* fn)());
-    static void updateBattlefieldHover(int* mouseX, int* mouseY, UiEventArea* areas, int active, void(__cdecl* fn)(int));
-    static void calculateCursorTypeAtZoom(int x, int y, int* result, UiEventArea* areas, void(__cdecl* fn)(int, int, int*));
     static void drawDecorUiElements(const DrawDecorUiElementData& data);
-    static bool prepareZoomPresentation(const DrawDecorUiElementData& data);
 
     static bool is_valid_ptr(void* p);
 
@@ -1684,11 +1482,18 @@ private:
     static void drawFogOnWorld(const FogDrawData& data);
     static void drawFogOnWorld_v2(const FogDrawData& data);
 
+    static int  addDrawListRecord(const DrawListAddresses& addresses, int layer, const uint8_t* record);
+    static int  buildPlayerPalette(const PlayerPaletteAddresses& addresses, Pixel* palette);
+
     // Common functions to process strategic map
     static void readStrategicMapFromFile(UiStrategicMapElement* mapData, const ReadStrategicMapData& data);
     static void drawFogOnStrategicMap(UiStrategicMapElement* mapData, const FogOnStrategicMap& data);
     static void drawScreenRectOnStrategicMap(UiStrategicMapElement* mapData, int offsetX, int offsetY, const ScreenRectDrawData& data);
     static void drawPlaneCrossOnStrategicMap(PlaneData* mapData, const PlaneMapDrawData& data);
+    static int  strategicMapLeft(const UiStrategicMapElement* mapData);
+    static void hookStrategicMapClick(UiStrategicMapElement* mapData);
+    static void __fastcall strategicMapClick(UiStrategicMapElement* self, void* /*dummy*/, UiEvent* event);
+    static inline void(__thiscall* strategicMapClickOriginal_)(UiElementBase*, UiEvent*) = nullptr;
 
     // Common functions to disable/enable in-game UI
     static void addUiElement(UiElementBase* elem, const AddUiElementData& data);
@@ -1696,7 +1501,5 @@ private:
     static void calculateClosedArea(UiElementBase* self, const CalculateClosedAreaData& data);
     static void dispatchMouseButtonEvent(const DispatchMouseButtonEventData& data);
     static void dispatchMouseMoveEvent(const DispatchMouseMoveEventData& data);
-    static UiEventArea* battlefieldAt(UiEventArea* areas, int x, int y, int eventTag = 0);
-    static bool areaOwnsPoint(UiEventArea* areas, UiEventArea* area, int x, int y, int eventTag);
     static int  dispatchWndMessage(const DispatchWndMessageData& data);
 };

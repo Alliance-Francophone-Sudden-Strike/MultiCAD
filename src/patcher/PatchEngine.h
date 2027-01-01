@@ -2,14 +2,13 @@
 
 #include "MemoryRelocator.h"
 #include "CodePatcher.h"
+#include "CodeEdit.h"
 #include "ProfileBase.h"
 #include "LdrNotification.h"
 #include "GameDllHooks.h"
+#include "Log.h"
 
 #include <memory>
-#ifdef _DEBUG
-#include <format>
-#endif
 
 struct PatchSession
 {
@@ -82,9 +81,7 @@ public:
         // 1) Relocations first (so hooks see final addresses)
         if (!relocator_->apply(mod, profile.relocations(), outSession.reloc))
         {
-#ifdef _DEBUG
-            OutputDebugStringA("Couldn't patch relocations.\n");
-#endif
+            Log::Write("patches: the buffers could not be moved");
             return false;
         }
 
@@ -93,24 +90,29 @@ public:
         // 2) Hooks
         if (!injector_->apply(mod, profile.hooks(), profile.patches()))
         {
-#ifdef _DEBUG
-            OutputDebugStringA("Couldn't patch hooks.\n");
-#endif
+            Log::Write("patches: the hooks could not be written");
             relocator_->revert(outSession.reloc);
             return false;
         }
 
-#ifdef _DEBUG
-        OutputDebugStringA("Applied PatchEngine.\n");
-#endif
+        Log::Write("patches: applied");
+
+        // 3) Features, each on its own
+        GameGlobals globals(mod.base);
+        globals.addReloc(outSession.reloc.gaps);
+
+        for (const FeatureSpec& feature : profile.features())
+        {
+            CodeEdit code(mod, globals);
+            const char* const state = feature.install(code);
+            Log::Write("%s: %s", feature.name, state);
+        }
 
         outSession.active = true;
         return true;
     }
 
     void Shutdown() { }
-
-    bool skippedUnverified() const { return injector_ && injector_->skippedUnverified(); }
 
 private:
     std::unique_ptr<MemoryRelocator> relocator_;

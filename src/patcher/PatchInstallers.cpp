@@ -4,13 +4,29 @@
 #include "GameModuleNames.h"
 #include "ProfileOverride.h"
 #include "UIFilter.h"
+#include "UIScale.h"
 #include "CursorMapping.h"
+#include "BinkVideo.h"
 #include "MapFile.h"
 #include "StatsReporter.h"
 #include "OutcomeHook.h"
+#include "LiveZoom.h"
+#include "RouterSearch.h"
+#include "LeavePause.h"
+#include "CrashDump.h"
+#include "Log.h"
+
+// An installer that returns false has logged why.
+static void LogInstalled(const char* const feature, const bool installed)
+{
+    if (installed)
+        Log::Write("%s: on", feature);
+}
 
 bool InstallGamePatches(TargetState& state, uintptr_t base, size_t size, const std::wstring& path)
 {
+    CrashDump::Rearm();
+
     DllVersionDetector& detector = DllVersionDetector::GetInstance();
     GameVersion version = detector.GetOrDetectGameVersion(DllType::Game, path, base, size);
     DetectionStatus status = detector.GetDetectionStatus(DllType::Game);
@@ -22,7 +38,6 @@ bool InstallGamePatches(TargetState& state, uintptr_t base, size_t size, const s
     if (status == DetectionStatus::UnsupportedHash && GameModules::IsHs2EngineHost(path))
         return false;
 
-    Zoom::GetState().setMode(Zoom::Mode::Off);
     UIScale::Allow(false);
     std::thread([] { AudioHelper::EnsureMaxVolume(); }).detach();
 
@@ -109,46 +124,18 @@ bool InstallGamePatches(TargetState& state, uintptr_t base, size_t size, const s
         return false;
     }
 
-    // HS2Engine asks for a UI scale through SetUiScale; only the HS_2 profile honours it.
-    UIScale::Allow(version == GameVersion::HS_2 && !state.patchEngine->skippedUnverified());
-    Zoom::GetState().setMode(
-        state.patchEngine->skippedUnverified() ? Zoom::Mode::Off : Screen::GetZoom());
-    GameDllHooks::configureWorldIsolation(
-        !state.patchEngine->skippedUnverified() &&
-        version == detector.GetGameVersion(DllType::Game)
-            ? version : GameVersion::UNKNOWN);
-    Zoom::GetState().setIndicatorAnchor(Screen::GetZoomIndicator());
-    Zoom::GetState().setIndicatorShape(Screen::GetZoomIndicatorShape());
-    Zoom::GetState().setIndicatorScale(Screen::GetZoomIndicatorScale());
-    Zoom::GetState().setPersistentIndicator(Screen::GetPersistentZoomIndicator());
-    Zoom::GetState().setEngineIndicator(false);  // until HS2Engine calls GetZoomIndicator
-    Zoom::GetState().setInvertZoom(Screen::GetInvertZoom());
-    Zoom::GetState().setZoomOnCursor(Screen::GetZoomOnCursor());
-    // The zoom to 3x is HS2Engine's, smooth with [Game] SmoothZoom; any other game keeps
-    // the upstream steps.
-    Zoom::GetState().setSmooth(GameDllHooks::hs2EngineGame(), Screen::GetSmoothZoom());
-    SetRenderThreads(Screen::GetRenderThreads());
-    g_frameStats = Screen::GetFrameStats();
-
-    // None of the addresses it needs lie in a relocated gap, so the module base
-    // is the whole of the mapping.
-    GameGlobals statsGlobals(module.base);
-    Stats::InstallOutcomeHook(statsGlobals, version);
-
     return true;
 }
 
 bool UninstallGamePatches(TargetState& state)
 {
-    Zoom::GetState().setMode(Zoom::Mode::Off);
-    Zoom::GetState().setEngineIndicator(false);
-
     if (state.active)
     {
         state.patchSession.Unapply();
         state.patchEngine.reset();
     }
 
+    LiveZoom::Uninstall();
     GameDllHooks::shutdown();
 
     GetUIFilter().setEnabled(true);
@@ -158,6 +145,8 @@ bool UninstallGamePatches(TargetState& state)
 
 bool InstallMenuPatches(TargetState& state, uintptr_t base, size_t size, const std::wstring& path)
 {
+    CrashDump::Rearm();
+
     std::thread([] { AudioHelper::EnsureMaxVolume(); }).detach();
 
     DllVersionDetector& detector = DllVersionDetector::GetInstance();
@@ -202,6 +191,7 @@ bool InstallMenuPatches(TargetState& state, uintptr_t base, size_t size, const s
 
     CursorMapping::Install(module.base);
     MapFile::Install(module.base);
+    BinkVideo::Install(module.base);
 
     MenuDllHooks::init(module.base);
     state.patchEngine.emplace(
@@ -352,6 +342,33 @@ std::vector<TargetInfo> CreatePatchTargets()
 
         addConfigured(DllType::Menu, InstallMenuPatches, UninstallMenuPatches);
         addConfigured(DllType::Game, InstallGamePatches, UninstallGamePatches);
+    }
+
+    // DirectPlay's TCP/IP provider
+    {
+        TargetInfo tcpIpTarget;
+        tcpIpTarget.namePart = L"dpwsockx";
+        tcpIpTarget.onLoaded = [](TargetState&, const uintptr_t base, size_t, const std::wstring&)
+        {
+            const bool installed = RouterSearch::Install(base);
+            LogInstalled("shorter router search", installed);
+            return installed;
+        };
+        tcpIpTarget.onUnloaded = [](const TargetState& state) { RouterSearch::Uninstall(state.base); };
+        targets.push_back(std::move(tcpIpTarget));
+    }
+
+    // DirectPlay itself
+    {
+        TargetInfo directPlayTarget;
+        directPlayTarget.namePart = L"dplayx";
+        directPlayTarget.onLoaded = [](TargetState&, const uintptr_t base, size_t, const std::wstring&)
+        {
+            const bool installed = LeavePause::Install(base);
+            LogInstalled("shorter pause when leaving", installed);
+            return installed;
+        };
+        targets.push_back(std::move(directPlayTarget));
     }
 
     return targets;

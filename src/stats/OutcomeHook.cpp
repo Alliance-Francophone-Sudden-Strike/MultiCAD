@@ -1,105 +1,38 @@
 #include "pch.h"
 #include "OutcomeHook.h"
 
+#include "CodeEdit.h"
 #include "StatsReporter.h"
 
-#include <cstdarg>
-#include <cstdio>
-#include <cstring>
 #include <algorithm>
 #include <mutex>
 #include <vector>
 
 namespace
 {
-    // One address set per game dll build.
-    //
-    // The poster is hooked, not the emitter that calls it: the patcher has no
-    // trampoline, so taking the emitter would mean transcribing its score loops
-    // whole. Nothing is lost by dropping down one level - the emitter writes the
-    // player index to V1 and passes table[ITXT_OBR + outcome] straight through,
-    // so both are readable from inside the poster.
-    struct OutcomeLayout
-    {
-        uintptr_t posterRva;        // hooked
-        uintptr_t postInnerRva;     // what the poster forwards to
-        uintptr_t textTableRva;     // char**, resolved from dat/lng
-        uintptr_t playerTableRva;   // player records, stride 0xB5
-        uintptr_t var1Rva;          // token variable V1
-
-        // Index of the player at this machine, which the emitter compares the
-        // announced player against.
-        uintptr_t localPlayerRva;
-
-        // Landscape scheme: the sixth dword of XCHNG\ToGame\map_info, clamped by
-        // the loader to 0..3. Zero-initialised BSS also reads as 0 (summer), so
-        // it only means anything once a map is loaded - hence sampling it from
-        // the hook rather than at patch time.
-        uintptr_t mapSchemeRva;
-    };
-
-    // Resource War v2.4, shared by RWG 3.6.
-    constexpr OutcomeLayout kOutcomeRwV24
-    {
-        0x00046830, 0x0009F400, 0x00E04864, 0x008C2248,
-        0x010ADDA8, 0x010AE434, 0x001313A4,
-    };
-
-    // Stock v2.2, Hidden Stroke 2 and FMRM 2.1.5.3. FMRM ships this ASPack-packed,
-    // but the patcher runs against the unpacked image, so the RVAs still hold.
-    constexpr OutcomeLayout kOutcomeSs2V22
-    {
-        0x00046D10, 0x000A2930, 0x00DD54F0, 0x00892FB0,
-        0x0106E9D0, 0x0106F05C, 0x0014238C,
-    };
-
-    const OutcomeLayout* OutcomeLayoutFor(const GameVersion version)
-    {
-        switch (version)
-        {
-        case GameVersion::SS_RW_V2_4:
-            return &kOutcomeRwV24;
-
-        case GameVersion::SS_2:
-        case GameVersion::HS_2:
-        case GameVersion::FMRM_2_1_5_3:
-            return &kOutcomeSs2V22;
-
-        default:
-            return nullptr;
-        }
-    }
-
     constexpr size_t kPlayerStride  = 0xB5;
     constexpr size_t kPlayerSlots   = 13;
     constexpr size_t kPlayerNameCap = 0x20;
 
-    // The same 2-byte id the menu record keeps at +0x20. The mis_players parser
-    // copies it in at this offset, after the name and the status byte.
+    // The same RGB565 colour the menu record keeps at +0x20. The mis_players
+    // parser copies it in at this offset, after the name and the status byte.
     constexpr size_t kPlayerNetId   = 0x21;
 
-    // ITXT_OBR and its variants, verified against Dat/lng: 46 tie, 47 won,
-    // 48 lost, 49 left the game, 50..51 empty but still reachable.
-    constexpr size_t kItxtObr    = 46;
-    constexpr int    kOutcomeMax = 5;
+    // Tie, won, lost, left the game, then two empty texts still reachable.
+    // Verified against Dat/lng (46..51) and SS1's intrtext.dat (33..38).
+    constexpr int kOutcomeMax = 5;
 
-    // First 13 bytes of the poster. All esp-relative, so no relocation rewrites
-    // them and they can be compared against the loaded image directly.
-    constexpr U8 kPosterSignature[]
-    {
-        0x8B, 0x4C, 0x24, 0x10,   // mov ecx, [esp+0x10]
-        0x8B, 0x54, 0x24, 0x0C,   // mov edx, [esp+0x0C]
-        0x8D, 0x44, 0x24, 0x14,   // lea eax, [esp+0x14]
-        0x50,                     // push eax
-    };
-
-    // The poster is a thunk onto this. __thiscall in the original: self in ecx,
+    // __thiscall in the original: self in ecx,
     // everything else on the stack - which is what __fastcall produces once a
     // second register argument is declared and left unused.
     using PostInnerFn = void(__fastcall)(void* self, int edxUnused,
                                          int a2, int a3, const char* text, void* varargs);
 
+    // Where the poster calls it.
+    constexpr uintptr_t kInnerCall = 0x18;
+
     PostInnerFn*        g_inner{ nullptr };
+    size_t              g_firstOutcomeText{ 0 };
     const char* const** g_textTable{ nullptr };
     const char*         g_playerTable{ nullptr };
     const S32*          g_var1{ nullptr };
@@ -195,7 +128,7 @@ namespace
 
         for (int i = 0; i <= kOutcomeMax; ++i)
         {
-            if (table[kItxtObr + i] == text)
+            if (table[g_firstOutcomeText + i] == text)
             {
                 outcome = i;
                 return true;
@@ -252,99 +185,40 @@ namespace
             return;
 
         const S32 scheme = *g_mapScheme;
-        if (scheme < 0 || scheme > 3)
+        if (scheme < 0)
             return;
 
         std::lock_guard<std::mutex> lock(g_outcomeMutex);
         g_scheme = scheme;
     }
 
-    // Stands in for the poster, transcribed from it. va_start supplies the
-    // `lea eax,[esp+0x14]` the original passes as its varargs pointer.
-    void __cdecl PostMessageDetour(void* self, int a2, int a3, const char* text, ...)
+    void __fastcall PostInner(void* const self, const int edx, const int a2, const int a3,
+                              const char* const text, void* const varargs)
     {
         SampleMapScheme();
         NoteOutcome(text);
-
-        va_list args;
-        va_start(args, text);
-        g_inner(self, 0, a2, a3, text, args);
-        va_end(args);
+        g_inner(self, edx, a2, a3, text, varargs);
     }
+}
 
-    bool WriteJump(U8* target, const void* detour)
+FeatureSpec Stats::OutcomeFeature(const OutcomeLayout& layout)
+{
+    return { "match outcomes", [a = layout](CodeEdit& code)
     {
-        constexpr size_t kJumpSize = 5;
+        g_inner            = code.branch(a.posterRva + kInnerCall, a.postInnerRva, &PostInner);
+        g_firstOutcomeText = a.firstOutcomeText;
+        g_textTable        = code.at<const char* const*>(a.textTableRva);
+        g_playerTable      = code.at<const char>(a.playerTableRva);
+        g_var1             = code.at<const S32>(a.var1Rva);
+        g_localPlayer      = code.at<const S32>(a.localPlayerRva);
+        g_mapScheme        = code.at<const S32>(a.mapSchemeRva);
 
-        DWORD oldProtect{};
-        if (!VirtualProtect(target, kJumpSize, PAGE_EXECUTE_READWRITE, &oldProtect))
-            return false;
-
-        const intptr_t rel = reinterpret_cast<intptr_t>(detour)
-                           - reinterpret_cast<intptr_t>(target) - static_cast<intptr_t>(kJumpSize);
-
-        target[0] = 0xE9;
-        *reinterpret_cast<int32_t*>(target + 1) = static_cast<int32_t>(rel);
-
-        VirtualProtect(target, kJumpSize, oldProtect, &oldProtect);
-        FlushInstructionCache(GetCurrentProcess(), target, kJumpSize);
-
-        return true;
-    }
+        return code.apply();
+    } };
 }
 
 namespace Stats
 {
-    bool InstallOutcomeHook(GameGlobals& globals, const GameVersion version)
-    {
-        // Guessing at a build whose addresses were never read would patch
-        // whatever happens to sit at that offset.
-        const OutcomeLayout* layout = OutcomeLayoutFor(version);
-        if (layout == nullptr)
-        {
-#ifdef _DEBUG
-            OutputDebugStringA(("[MultiCAD] outcome hook: no addresses for version "
-                                 + std::to_string(static_cast<int>(version)) + "\n").c_str());
-#endif
-            return false;
-        }
-
-        auto* poster = globals.getPtr<U8>(layout->posterRva);
-
-        if (std::memcmp(poster, kPosterSignature, sizeof(kPosterSignature)) != 0)
-        {
-            std::string got;
-            for (size_t i = 0; i < sizeof(kPosterSignature); ++i)
-            {
-                char byte[8];
-                std::snprintf(byte, sizeof(byte), "%02X", poster[i]);
-                got += byte;
-            }
-
-#ifdef _DEBUG
-            OutputDebugStringA(("[MultiCAD] outcome hook: signature mismatch, got " + got + "\n").c_str());
-#endif
-            return false;
-        }
-
-        g_inner       = globals.getFn<PostInnerFn>(layout->postInnerRva);
-        g_textTable   = globals.getPtr<const char* const*>(layout->textTableRva);
-        g_playerTable = globals.getPtr<const char>(layout->playerTableRva);
-        g_var1        = globals.getPtr<const S32>(layout->var1Rva);
-        g_localPlayer = globals.getPtr<const S32>(layout->localPlayerRva);
-        g_mapScheme   = globals.getPtr<const S32>(layout->mapSchemeRva);
-
-        if (!WriteJump(poster, reinterpret_cast<const void*>(&PostMessageDetour)))
-        {
-#ifdef _DEBUG
-            OutputDebugStringA("[MultiCAD] outcome hook: could not write the jump\n");
-#endif
-            return false;
-        }
-
-        return true;
-    }
-
     void ResetOutcomes()
     {
         std::lock_guard<std::mutex> lock(g_outcomeMutex);

@@ -6,6 +6,7 @@
 #endif
 
 #include "KnownGapSites.h"
+#include "Log.h"
 #include "PatchTypes.h"
 #include "util.h"
 
@@ -33,9 +34,7 @@ public:
         size_t textSize = 0;
         if (!findCodeSection(mod, textBase, textSize) || textBase == 0 || textSize == 0)
         {
-#ifdef _DEBUG
-            OutputDebugStringA("Couldn't find code section.\n");
-#endif
+            Log::Write("patches: no code section found");
             return false;
         }
 
@@ -96,9 +95,6 @@ public:
                 return false;
             }
         }
-#ifdef _DEBUG
-        OutputDebugStringA(std::format("Dll located on 0x{:x}\n", mod.base).c_str());
-#endif
 
         return true;
     }
@@ -228,9 +224,7 @@ private:
 
         VirtualProtect(textPtr, textSize, oldProtect, &oldProtect);
 
-#ifdef _DEBUG
-        OutputDebugStringA(std::format("Patched {} refs via .reloc.\n", patched).c_str());
-#endif
+        Log::Write("patches: %u addresses moved to larger buffers, by relocations", static_cast<unsigned>(patched));
 
         return true;
     }
@@ -314,12 +308,8 @@ private:
 
         VirtualProtect(reinterpret_cast<void*>(textBase), textSize, oldProtect, &oldProtect);
 
-#ifdef _DEBUG
-        if (patched)
-            OutputDebugStringA(std::format("Patched {} globals by scanning.\n", patched).c_str());
-        else
-            OutputDebugStringA("[Critical] Check that the DLL is identified as packed since there is 0 patched global variables. Check output of IsPackedModule method.\n");
-#endif
+        // None at all usually means a packed dll that was not recognised as one.
+        Log::Write("patches: %u addresses moved to larger buffers, by scanning", static_cast<unsigned>(patched));
 
         return true;
     }

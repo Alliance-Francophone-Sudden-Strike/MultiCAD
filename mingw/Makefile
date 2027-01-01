@@ -23,7 +23,7 @@ GEN     := obj/gen
 # emit it as 48MB of zeros on disk.
 CXXFLAGS := -std=gnu++2b -m32 -Os -pipe -fno-strict-aliasing -fpermissive -w \
            -include $(HERE)msvc_compat.h \
-           -I $(HERE)shim \
+           -I $(HERE)shim -I $(HERE)shaders \
            -I $(GEN)/core -I $(GEN)/ui -I $(GEN)/patcher -I $(GEN)/profiles -I $(GEN)/stats -I $(GEN) \
            -DWIN32 -DNDEBUG -DMULTICAD_EXPORTS -D_WINDOWS -D_USRDLL \
            -DUNICODE -D_UNICODE \
@@ -38,20 +38,33 @@ LDFLAGS := -m32 -shared -Wl,--subsystem,windows -Wl,--enable-stdcall-fixup \
            -Wl,--exclude-all-symbols $(HERE)cadMulti.def
 
 SRCS := main.cpp mingw_export.cpp \
-        core/pch.cpp core/GameIni.cpp core/cad.cpp core/Parallel.cpp core/renderer.cpp core/ScreenConfig.cpp core/util.cpp \
+        core/pch.cpp core/GameIni.cpp core/cad.cpp core/CrashDump.cpp core/Log.cpp core/renderer.cpp \
+        core/ScaledPresenter.cpp core/ScreenConfig.cpp core/util.cpp core/ZoomScaler.cpp \
         patcher/DllMonitor.cpp patcher/DllVersionDetector.cpp patcher/GameDllHooks.cpp \
         patcher/MenuDllHooks.cpp patcher/PatchInstallers.cpp \
-        stats/MatchStatsReader.cpp stats/OutcomeHook.cpp stats/StatsReporter.cpp \
+        patcher/AutoSave.cpp patcher/LeavePause.cpp patcher/LiveZoom.cpp patcher/LoadingNames.cpp \
+        patcher/LoadingPause.cpp patcher/RouterSearch.cpp patcher/SavedSeats.cpp patcher/SaveMessage.cpp \
+        patcher/SaveNames.cpp patcher/ViewPacing.cpp \
+        stats/LobbyNotifier.cpp stats/MatchStatsReader.cpp stats/OutcomeHook.cpp stats/StatsReporter.cpp \
         ui/UIFilter.cpp ui/ResolutionVerifier.cpp ui/ResolutionDialog.cpp
 OBJS := $(addprefix obj/,$(SRCS:.cpp=.o))
 RES  := obj/version.res
+
+# The compiled shaders are committed: this is only needed after a change to an .hlsl file.
+.PHONY: shaders
+shaders:
+	@mkdir -p obj shaders
+	i686-w64-mingw32-gcc -O2 $(HERE)shaderc.c -o obj/shaderc.exe -ld3dcompiler_47
+	WINEDEBUG=-all wine obj/shaderc.exe $(SRCDIR)/core/ScaledPresentVS.hlsl vs_4_0 g_scaledPresentVS shaders/ScaledPresentVS.h
+	WINEDEBUG=-all wine obj/shaderc.exe $(SRCDIR)/core/ScaledPresentPS.hlsl ps_4_0 g_scaledPresentPS shaders/ScaledPresentPS.h
 
 RT_DLLS := libstdc++-6.dll libgcc_s_dw2-1.dll libwinpthread-1.dll
 GCC_LIBDIR := $(dir $(shell $(CXX) -print-libgcc-file-name))
 
 SRC_FILES := $(shell find $(SRCDIR) -type f 2>/dev/null)
 
-.PHONY: all mt clean test zoom-test world-isolation-test zoom-render-test import-hooks-test analyze-dll-test prep
+.DEFAULT_GOAL := all
+.PHONY: all mt clean test zoom-render-test import-hooks-test analyze-dll-test prep
 all: bin/cadMulti_mt.dll bin/cadMulti.dll
 mt:  bin/cadMulti_mt.dll
 
@@ -62,7 +75,7 @@ obj/.prep-stamp: $(SRC_FILES) $(HERE)prep.py $(HERE)mingw_export.cpp
 	@python3 $(HERE)prep.py
 
 HOT_CXXFLAGS := -O2 -msse2 -mfpmath=387
-obj/core/renderer.o: CXXFLAGS += $(HOT_CXXFLAGS)
+obj/core/renderer.o obj/core/ZoomScaler.o: CXXFLAGS += $(HOT_CXXFLAGS)
 
 obj/%.o: obj/.prep-stamp
 	@mkdir -p $(dir $@)
@@ -93,7 +106,7 @@ bin/cadMulti.dll: $(OBJS) $(RES)
 
 # LoadLibrary smoke test under Wine. Runs from bin/ so cadMulti.dll finds its
 # sidecar runtime DLLs (mirrors dropping everything into the game folder).
-test: zoom-test uiscale-test world-isolation-test import-hooks-test zoom-render-test all analyze-dll-test
+test: uiscale-test import-hooks-test zoom-render-test all analyze-dll-test
 	@i686-w64-mingw32-gcc -m32 -O2 $(HERE)loadtest.c -o bin/loadtest.exe
 	@cd bin && for d in cadMulti_mt.dll cadMulti.dll; do \
 	    echo "== $$d =="; WINEDEBUG=-all wine loadtest.exe "$$d" || exit 1; \
@@ -115,20 +128,10 @@ analyze-dll-test: bin/analyze_dll_test.exe bin/cadMulti.dll
 	    bin/cadMulti.dll bin/cadMulti_mt.dll bin/libstdc++-6.dll \
 	    obj/truncated.bin obj/garbage.bin
 
-zoom-test:
-	@mkdir -p obj
-	$(HOST_CXX) -std=c++20 -Wall -Wextra -pedantic -I$(SRCDIR)/core ../tests/zoom_test.cpp -o obj/zoom_test
-	obj/zoom_test
-
 uiscale-test:
 	@mkdir -p obj
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -pedantic -I$(SRCDIR)/core ../tests/uiscale_test.cpp -o obj/uiscale_test
 	obj/uiscale_test
-
-world-isolation-test:
-	@mkdir -p obj
-	$(HOST_CXX) -std=c++20 -Wall -Wextra -pedantic -I$(SRCDIR)/core -I$(SRCDIR)/patcher ../tests/world_isolation_test.cpp -o obj/world_isolation_test
-	obj/world_isolation_test
 
 # Import redirects against a fake image, bound and not yet bound, under Wine.
 bin/import_hooks_test.exe: ../tests/import_hooks_test.cpp $(SRCDIR)/patcher/ImportHooks.h

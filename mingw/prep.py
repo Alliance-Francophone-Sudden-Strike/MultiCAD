@@ -41,7 +41,7 @@ def fix_uifilter_case(src: str) -> str:
 
 
 _CONV_RE = re.compile(
-    r'\bget(Fn|Ptr)<\s*'
+    r'\b(getFn|getPtr|at)<\s*'
     r'([A-Za-z_][\w:\s]*(?:\s*\*)*)\s*'                 # return type
     r'\(\s*__(cdecl|stdcall|thiscall|fastcall)\s*\)\s*' # calling convention
     r'\(([^()]*)\)\s*>'                                 # parameter list
@@ -53,7 +53,7 @@ def fix_calling_conv(src: str) -> str:
     def repl(m):
         which, ret, conv, args = (m.group(1), m.group(2).strip(),
                                   m.group(3), m.group(4).strip())
-        return f'get{which}<mscc::{conv}_<{ret}({args})>::type>'
+        return f'{which}<mscc::{conv}_<{ret}({args})>::type>'
     return _CONV_RE.sub(repl, src)
 
 
@@ -74,7 +74,47 @@ def fix_using_conv(src: str) -> str:
     return _USING_CONV_RE.sub(repl, src)
 
 
+_NAKED_RE = re.compile(
+    r'static __declspec\(naked\) void (\w+)\(\)\s*\{\s*__asm\s*\{(.*?)\n    \}\s*\n\}', re.S)
+
+
+def fix_naked_asm(src: str) -> str:
+    """static __declspec(naked) void F() { __asm { ... } } -> a GCC naked function.
+
+    Each C++ name the code uses (`call Name`, `[g_name]`) becomes an "i" operand, so GCC
+    supplies the mangled symbol; each label gets the function's name, to be unique."""
+    def repl(m):
+        name, body = m.group(1), m.group(2)
+        lines = [re.sub(r'\s*(//|;).*', '', l).strip() for l in body.splitlines()]
+        lines = [l for l in lines if l]
+        labels = {l[:-1] for l in lines if re.fullmatch(r'\w+:', l)}
+        operands = []
+
+        def operand(symbol):
+            if symbol not in operands:
+                operands.append(symbol)
+            return f'%c{operands.index(symbol)}'
+
+        out = []
+        for l in lines:
+            for label in labels:
+                l = re.sub(rf'\b{label}\b', f'.L{name}_{label}', l)
+            l = re.sub(r'^call\s+([A-Za-z_]\w*)$', lambda c: 'call ' + operand(c.group(1)), l)
+            l = re.sub(r'\[([A-Za-z_]\w*)\]',
+                       lambda c: c.group(0) if c.group(1) in _REGISTERS else f'[{operand(c.group(1))}]', l)
+            out.append(f'        "{l}\\n"')
+        inputs = ', '.join(f'"i"(&{o})' for o in operands)
+        return (f'static __attribute__((naked, noinline, noclone)) void {name}()\n{{\n'
+                '    __asm__ volatile(".intel_syntax noprefix\\n"\n' + '\n'.join(out)
+                + f'\n        ".att_syntax prefix\\n" : : {inputs});\n}}')
+    return _NAKED_RE.sub(repl, src)
+
+
+_REGISTERS = {'eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'ebp', 'esp'}
+
 PATCHES = {
+    "patcher/LoadingNames.cpp":       [fix_naked_asm],
+    "patcher/SaveNames.cpp":          [fix_naked_asm],
     "ui/SplashTextRenderer.h":        [drop_seh],
     "patcher/GameDllHooks.cpp":       [drop_seh, fix_uifilter_case],
     "ui/UIFilter.cpp":               [fix_uifilter_case],
@@ -153,7 +193,7 @@ def main() -> int:
             print(f"prep: calling conventions in {os.path.relpath(fp, GEN)}")
 
     # guards: no SEH keywords, and no bare calling convention GCC would drop
-    bad_seh, bad_conv = [], []
+    bad_seh, bad_conv, bad_naked = [], [], []
     for fp in sources:
         with open(fp, "r", encoding="utf-8", errors="surrogateescape") as f:
             for i, line in enumerate(f, 1):
@@ -161,10 +201,16 @@ def main() -> int:
                 where = f"{os.path.relpath(fp, GEN)}:{i}"
                 if re.search(r'(?<![\w"])__(try|except|finally|leave)\b', code):
                     bad_seh.append(where)
+                if re.search(r'\bnaked\)\s+void|\b__asm\b', code):
+                    bad_naked.append(where)
                 if _BARE_CONV_RE.search(code):
                     bad_conv.append(where)
     if bad_seh:
         print("prep: SEH keywords still present:\n  " + "\n  ".join(bad_seh), file=sys.stderr)
+        return 1
+    if bad_naked:
+        print("prep: inline assembly GCC cannot read, add the file to PATCHES:\n  "
+              + "\n  ".join(bad_naked), file=sys.stderr)
         return 1
     if bad_conv:
         print("prep: bare calling convention GCC would silently drop:\n  "

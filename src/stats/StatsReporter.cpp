@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "StatsReporter.h"
 
+#include "AutoSave.h"
 #include "GameIni.h"
+#include "Log.h"
 #include "MapFile.h"
 #include "ModInfo.h"
 #include "version.h"
@@ -46,39 +48,24 @@ namespace
         return Trim(GameIni::Read("Game", "StatsUrl"));
     }
 
-    std::wstring Widen(const std::string& text, UINT codePage)
+    std::wstring Widen(const std::string& text, UINT codePage, DWORD flags = 0)
     {
         if (text.empty())
             return {};
 
-        const int size = MultiByteToWideChar(codePage, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+        const int size = MultiByteToWideChar(codePage, flags, text.data(), static_cast<int>(text.size()), nullptr, 0);
         if (size <= 0)
             return {};
 
         std::wstring wide(static_cast<size_t>(size), L'\0');
-        MultiByteToWideChar(codePage, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
+        MultiByteToWideChar(codePage, flags, text.data(), static_cast<int>(text.size()), wide.data(), size);
 
         return wide;
     }
 
-    // The game hands us text in the local ANSI code page - Cyrillic player names
-    // in the Russian builds - and JSON has to be UTF-8.
-    std::string ToUtf8(const std::string& ansi)
+    std::string ToUtf8(const std::string& text)
     {
-        const std::wstring wide = Widen(ansi, CP_ACP);
-        if (wide.empty())
-            return {};
-
-        const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                                             nullptr, 0, nullptr, nullptr);
-        if (size <= 0)
-            return {};
-
-        std::string utf8(static_cast<size_t>(size), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                            utf8.data(), size, nullptr, nullptr);
-
-        return utf8;
+        return Log::Utf8(Stats::WideText(text));
     }
 
     std::string JsonEscape(const std::string& utf8)
@@ -131,20 +118,16 @@ namespace
         return end;
     }
 
-    // For text that is already UTF-8 - the map comes straight out of a game file
-    // rather than out of memory in the local code page.
     std::string JsonStringUtf8(const std::string& utf8, size_t maxLength)
     {
         return "\"" + JsonEscape(utf8.substr(0, Utf8Boundary(utf8, maxLength))) + "\"";
     }
 
-    std::string JsonString(const std::string& raw, size_t maxLength)
+    // Converted before the cut, which could otherwise split a character and leave
+    // the whole text looking like the local code page.
+    std::string JsonString(const std::string& text, size_t maxLength)
     {
-        std::string text = raw;
-        if (text.size() > maxLength)
-            text.resize(maxLength);
-
-        return "\"" + JsonEscape(ToUtf8(text)) + "\"";
+        return JsonStringUtf8(ToUtf8(text), maxLength);
     }
 
     std::string BranchesToJson(const UnitCounts& c)
@@ -218,6 +201,7 @@ namespace
     {
         bool  delivered{ false };
         bool  retryable{ false };
+        bool  badAddress{ false };
         DWORD error{ 0 };
         DWORD status{ 0 };
     };
@@ -225,13 +209,28 @@ namespace
     std::string DescribePost(const PostResult& result)
     {
         if (result.delivered)
-            return "ok (HTTP " + std::to_string(result.status) + ")";
+            return "sent, HTTP " + std::to_string(result.status);
+
+        if (result.badAddress)
+            return "not sent, the address in the ini is not a valid http or https URL";
 
         if (result.status != 0)
-            return "REFUSED HTTP " + std::to_string(result.status)
-                 + (result.retryable ? " - will retry" : " - body rejected, discarded");
+            return "refused, HTTP " + std::to_string(result.status);
 
-        return "NO RESPONSE err=" + std::to_string(result.error) + " - will retry";
+        switch (result.error)
+        {
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "not sent, the server name was not found";
+        case ERROR_WINHTTP_CANNOT_CONNECT:    return "not sent, the server does not accept connections";
+        case ERROR_WINHTTP_TIMEOUT:           return "not sent, the server did not answer in time";
+        case ERROR_WINHTTP_SECURE_FAILURE:    return "not sent, the server's certificate was not accepted";
+        default:                              return "not sent, error " + std::to_string(result.error);
+        }
+    }
+
+    void LogReport(const char* const what, const PostResult& result)
+    {
+        Log::Write("%s: %s%s", what, DescribePost(result).c_str(),
+                   result.delivered ? "" : result.retryable ? ", kept for the next match" : ", discarded");
     }
 
     PostResult PostJson(const std::string& url, const std::string& body)
@@ -259,12 +258,13 @@ namespace
         parts.lpszExtraInfo = extra;
         parts.dwExtraInfoLength = ARRAYSIZE(extra);
 
-        if (!WinHttpCrackUrl(wideUrl.c_str(), 0, 0, &parts))
-            return result;
-
         // Only the two web schemes: WinHttpCrackUrl happily parses others.
-        if (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS)
+        if (!WinHttpCrackUrl(wideUrl.c_str(), 0, 0, &parts)
+            || (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS))
+        {
+            result.badAddress = true;
             return result;
+        }
 
         const bool secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
 
@@ -417,6 +417,7 @@ namespace
 
         if (PendingFiles(dir).size() >= kMaxPendingReports)
         {
+            Log::Write("match report: multicad_pending is full, sending without a copy");
             return {};
         }
 
@@ -434,6 +435,7 @@ namespace
         FILE* file = nullptr;
         if (fopen_s(&file, path.c_str(), "wb") != 0 || file == nullptr)
         {
+            Log::Write("match report: no copy could be saved to multicad_pending");
             return {};
         }
 
@@ -478,6 +480,7 @@ namespace
             }
 
             const PostResult result = PostJson(url, body);
+            LogReport("earlier match report", result);
 
             if (result.delivered || !result.retryable)
             {
@@ -512,8 +515,11 @@ namespace Stats
             g_mapName.clear();
         }
 
-        // A file name, so in the local code page; stored as UTF-8 for ToJson.
-        std::string name = ToUtf8(MapFile::TakeLastOpened());
+        std::string map = MapFile::TakeLastOpened();
+        if (map.empty())
+            map = AutoSave::MapOf(MapFile::ResumedSave());
+
+        std::string name = ToUtf8(map);
         if (name.empty())
         {
             return;
@@ -572,6 +578,8 @@ namespace Stats
 
         if (!GameIni::Write("Game", "InstallId", fresh))
         {
+            Log::Write("match report: the install id could not be saved to the ini");
+
             // Not cached, so this is a new id per report, not per launch - the
             // server sees one install as a stream of them. A read-only game
             // folder is how this happens.
@@ -678,7 +686,10 @@ namespace Stats
 
         std::string body = ToJson(record);
         if (body.empty() || body.size() > kMaxBodyBytes)
+        {
+            Log::Write("match report: not sent, its size is %u bytes", static_cast<unsigned>(body.size()));
             return;
+        }
 
         std::thread([url, body = std::move(body)]() mutable
             {
@@ -689,9 +700,7 @@ namespace Stats
                 const std::string spooled = SpoolReport(body);
 
                 const PostResult result = PostJson(url, body);
-#ifdef _DEBUG
-                OutputDebugStringA(("[MultiCAD] report: " + DescribePost(result) + "\n").c_str());
-#endif
+                LogReport("match report", result);
 
                 // A rejected body is as finished as a delivered one.
                 if (!spooled.empty() && (result.delivered || !result.retryable))
@@ -711,5 +720,38 @@ namespace Stats
 
         // Runs at match start; the game must not wait on a server that is down.
         std::thread([url]() { FlushPendingNow(url); }).detach();
+    }
+
+    std::string ReadUrlSetting(const char* key)
+    {
+        return Trim(GameIni::Read("Game", key));
+    }
+
+    std::wstring WideText(const std::string& text)
+    {
+        const std::wstring wide = Widen(text, CP_UTF8, MB_ERR_INVALID_CHARS);
+        return wide.empty() ? Widen(text, CP_ACP) : wide;
+    }
+
+    std::string JsonText(const std::string& text, size_t maxLength)
+    {
+        return JsonString(text, maxLength);
+    }
+
+    std::string JsonUtf8(const std::string& utf8, size_t maxLength)
+    {
+        return JsonStringUtf8(utf8, maxLength);
+    }
+
+    std::string RandomUuid()
+    {
+        return NewInstallId();
+    }
+
+    bool PostOnce(const std::string& url, const std::string& body)
+    {
+        const PostResult result = PostJson(url, body);
+        Log::Write("lobby notice: %s", DescribePost(result).c_str());
+        return result.delivered;
     }
 }
