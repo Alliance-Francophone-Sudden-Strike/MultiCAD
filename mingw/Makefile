@@ -21,7 +21,9 @@ GEN     := obj/gen
 # -Os not -O2: GCC -O2 inlining costs ~28% .text here for no measured gain.
 # Never add -fdata-sections: g_rendererState is a 48MB .bss and ld would
 # emit it as 48MB of zeros on disk.
-CXXFLAGS := -std=gnu++2b -m32 -Os -pipe -fno-strict-aliasing -fpermissive -w \
+# -faligned-new=8: the heap of 32 bit Windows aligns to 8, GCC takes 16 for granted, and
+# ZoomScaler's vector of __m128i crashed half the time.
+CXXFLAGS := -std=gnu++2b -m32 -Os -pipe -fno-strict-aliasing -fpermissive -w -faligned-new=8 \
            -include $(HERE)msvc_compat.h \
            -I $(HERE)shim -I $(HERE)shaders \
            -I $(GEN)/core -I $(GEN)/ui -I $(GEN)/patcher -I $(GEN)/profiles -I $(GEN)/stats -I $(GEN) \
